@@ -1,2 +1,2151 @@
+// =====================================================================
+// OFFLINE RACING GAME - single-file version (Unity, C#)
+// Save as Assets/Scripts/RacingGame.cs. Press Play in any empty scene.
+// =====================================================================
+using Racing.Data;
+using Racing.Economy;
+using Racing.Race;
+using Racing.Save;
+using Racing.Security;
+using Racing.Tracks;
+using Racing.UI;
+using Racing.Vehicles;
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using UnityEngine;
+#if UNITY_EDITOR
+using UnityEditor;
+#endif
+using Object = UnityEngine.Object;
 
-
+// ===================== Bootstrap.cs =====================
+namespace Racing.Core
+{
+    /// <summary>
+    /// Zero-setup entry point: press Play in any empty scene and the game builds itself.
+    /// (Replace with a proper scene/prefab flow once real art and UI exist.)
+    /// </summary>
+    public static class Bootstrap
+    {
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+        static void Init()
+        {
+            if (Object.FindObjectOfType<GameFlow>() != null) return;
+            var go = new GameObject("Game");
+            Object.DontDestroyOnLoad(go);
+            go.AddComponent<AndroidProtection>();
+            go.AddComponent<GameFlow>();
+            go.AddComponent<DebugOverlay>();   // self-disables outside Development builds / editor
+            if (Object.FindObjectOfType<Light>() == null)
+            {
+                var l = new GameObject("Sun").AddComponent<Light>();
+                l.type = LightType.Directional; l.intensity = 1.1f;
+                l.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
+            }
+        }
+    }
+}
+
+// ===================== DebugOverlay.cs =====================
+namespace Racing.Core
+{
+    /// <summary>
+    /// Physics debug overlay: speed, RPM, gear, per-tire slip ratio/angle, load and suspension travel.
+    /// F3 (or a three-finger tap) toggles it. Compiled out of release builds so no debug menu ships.
+    /// </summary>
+    public class DebugOverlay : MonoBehaviour
+    {
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+        bool show;
+        GUIStyle style;
+
+        void Update()
+        {
+            if (Input.GetKeyDown(KeyCode.F3) || (Input.touchCount == 3 && Input.GetTouch(2).phase == TouchPhase.Began)) show = !show;
+        }
+
+        void OnGUI()
+        {
+            var rm = RaceManager.Instance;
+            if (!show || rm == null || rm.Player == null) return;
+            if (style == null) style = new GUIStyle(GUI.skin.label) { fontSize = Mathf.Max(12, Screen.height / 45), normal = { textColor = Color.yellow } };
+            var c = rm.Player.car;
+            string s = $"v {c.SpeedKmh:0} km/h  gear {c.engine.Gear}  rpm {c.engine.Rpm:0}  grounded {c.Grounded}\n";
+            string[] n = { "FL", "FR", "RL", "RR" };
+            for (int i = 0; i < 4; i++)
+            {
+                var w = c.wheels[i];
+                s += $"{n[i]} slipR {w.slipRatio,5:0.00}  slipA {w.slipAngle * Mathf.Rad2Deg,5:0.0}deg  load {w.load,6:0}N  comp {w.compression:0.000}m\n";
+            }
+            GUI.Label(new Rect(10, Screen.height * 0.3f, Screen.width, Screen.height * 0.4f), s, style);
+        }
+#endif
+    }
+}
+
+// ===================== GameData.cs =====================
+namespace Racing.Data
+{
+    public enum Tier { Starter, Mid, Elite }
+    public enum DriveLayout { FWD, RWD, AWD }
+    public enum DiffType { Open, LimitedSlip, Locked }
+
+    [Serializable]
+    public class CarSpec
+    {
+        public string id;
+        public string displayName;
+        public Tier tier;
+        public int priceUsd;
+        public int unlockWins;          // races won required before purchase
+        public int unlockCups;          // championship cups won required before purchase
+
+        public DriveLayout drive;
+        public DiffType diff;
+        public float frontTorqueSplit = 0.4f; // AWD only (0..1 to the front axle)
+
+        public float massKg;
+        public float wheelbase;
+        public float trackWidth;
+        public float comHeight;
+        public float comForwardBias;    // 0.5 = centred, >0.5 = more weight on front axle
+
+        public float[] torqueRpm;
+        public float[] torqueNm;
+        public float idleRpm;
+        public float redlineRpm;
+        public float engineBrakeNm;
+        public float[] gearRatios;
+        public float reverseRatio;
+        public float finalDrive;
+        public float drivetrainEfficiency;
+        public float shiftTime;
+
+        public float wheelRadius;
+        public float springRate;
+        public float damperBump;
+        public float damperRebound;
+        public float suspensionTravel;
+        public float antiRoll;
+
+        public float tireMu;
+        public float tireB;
+        public float tireC;
+        public float tireE;
+        public float frontGripScale = 1f;  // handling balance (understeer < 1 on front)
+        public float rearGripScale = 1f;
+
+        public float brakeTorque;
+        public float brakeBiasFront;
+
+        public float cd;
+        public float cl;
+        public float frontalArea;
+
+        public float maxSteerDeg;
+        public float steerSpeedFalloff;  // m/s at which steering is ~halved
+    }
+
+    [Serializable] public class CarDatabase { public CarSpec[] cars; }
+
+    [Serializable]
+    public class RaceDef
+    {
+        public string id;
+        public string cupId;
+        public string displayName;
+        public int laps;
+        public int basePrizeUsd;
+        public int aiCount;
+        public float aiSkill;           // 0..1 baseline
+        public int trackSeed;
+    }
+
+    [Serializable]
+    public class EconomyConfig
+    {
+        public int startingBalanceUsd;
+        public float[] placementMultiplier;     // index 0 = 1st place
+        public float fastestLapBonusPct;
+        public float cleanRacePct;
+        public float overtakeBonusUsd;
+        public float[] difficultyMultiplier;    // easy, normal, hard
+        public float[] repeatDecay;             // payout multiplier for 1st, 2nd, 3rd, ... replay
+        public int cupWinBonusUsd;
+        public RaceDef[] races;
+    }
+
+    public static class GameDataLoader
+    {
+        static CarDatabase _cars;
+        static EconomyConfig _eco;
+
+        public static CarDatabase Cars
+        {
+            get
+            {
+                if (_cars == null)
+                    _cars = JsonUtility.FromJson<CarDatabase>(EmbeddedData.CarsJson);
+                return _cars;
+            }
+        }
+
+        public static EconomyConfig Economy
+        {
+            get
+            {
+                if (_eco == null)
+                    _eco = JsonUtility.FromJson<EconomyConfig>(EmbeddedData.EconomyJson);
+                return _eco;
+            }
+        }
+
+        public static CarSpec FindCar(string id)
+        {
+            foreach (var c in Cars.cars) if (c.id == id) return c;
+            return null;
+        }
+    }
+}
+
+// ===================== EconomyManager.cs =====================
+namespace Racing.Economy
+{
+    public struct RaceResult
+    {
+        public string raceId;
+        public int place;              // 1-based
+        public float raceTime;
+        public float bestLap;
+        public bool setFastestLap;     // fastest lap of the whole field
+        public bool cleanRace;         // no heavy collisions
+        public int overtakes;
+    }
+
+    public struct Payout
+    {
+        public int basePrize, placement, fastestLap, clean, overtakes, firstWin, cupBonus, total;
+        public float difficultyMult, repeatMult;
+        public bool cupCompleted;
+    }
+
+    /// <summary>All prices, payouts and unlock rules come from Resources/economy.json and cars.json.</summary>
+    public static class EconomyManager
+    {
+        static SaveData D => SaveSystem.Data;
+        public static event Action BalanceChanged;
+
+        // Redundant, re-keyed in-memory copy of the balance: memory editors that change D.balance are detected and reverted.
+        static SecureInt guard; static SaveData guardFor;
+        static void SyncGuard() { guard.Value = D.balance; guardFor = D; }
+        public static int Balance
+        {
+            get
+            {
+                if (guardFor != D) SyncGuard();
+                else if (D.balance != guard.Value) D.balance = guard.Value;
+                return D.balance;
+            }
+        }
+
+        public static bool IsUnlocked(string carId) => D.unlockedCars.Contains(carId);
+
+        public static bool HasChosenStarter => D.unlockedCars.Count > 0;
+
+        /// <summary>The first car is free: pick any one Starter-tier car.</summary>
+        public static bool ChooseFreeStarter(string carId)
+        {
+            var car = GameDataLoader.FindCar(carId);
+            if (HasChosenStarter || car == null || car.tier != Tier.Starter) return false;
+            D.unlockedCars.Add(car.id);
+            D.selectedCar = car.id;
+            SaveSystem.Save();
+            return true;
+        }
+
+        public static bool MeetsRequirements(CarSpec c, out string reason)
+        {
+            reason = null;
+            if (D.totalWins < c.unlockWins) { reason = $"Win {c.unlockWins - D.totalWins} more race(s)"; return false; }
+            if (D.cupsWon.Count < c.unlockCups) { reason = $"Win {c.unlockCups - D.cupsWon.Count} more cup(s)"; return false; }
+            return true;
+        }
+
+        public static bool TryPurchase(string carId, out string reason)
+        {
+            reason = null;
+            var c = GameDataLoader.FindCar(carId);
+            if (c == null) { reason = "Unknown car"; return false; }
+            if (IsUnlocked(carId)) { reason = "Already owned"; return false; }
+            if (!MeetsRequirements(c, out reason)) return false;
+            int bal = Balance;
+            if (bal < c.priceUsd) { reason = $"Need ${c.priceUsd - bal:N0} more"; return false; }
+
+            D.balance -= c.priceUsd;         // balance can never go negative: checked above
+            D.totalSpent += c.priceUsd;
+            SyncGuard();
+            D.unlockedCars.Add(carId);
+            if (string.IsNullOrEmpty(D.selectedCar)) D.selectedCar = carId;
+            SaveSystem.Save();
+            BalanceChanged?.Invoke();
+            return true;
+        }
+
+        public static void SelectCar(string carId)
+        {
+            if (IsUnlocked(carId)) { D.selectedCar = carId; SaveSystem.Save(); }
+        }
+
+        /// <summary>Progress toward the next car the player can't yet afford (0..1) for the UI bar.</summary>
+        public static float ProgressToNextCar(out CarSpec next)
+        {
+            next = GameDataLoader.Cars.cars.Where(c => !IsUnlocked(c.id)).OrderBy(c => c.priceUsd).FirstOrDefault();
+            if (next == null || next.priceUsd <= 0) return 1f;
+            return Mathf.Clamp01((float)Balance / next.priceUsd);
+        }
+
+        public static Payout CalculatePayout(RaceDef race, RaceResult r)
+        {
+            var eco = GameDataLoader.Economy;
+            var rec = D.Record(race.id);
+            var p = new Payout();
+
+            float placeMult = r.place >= 1 && r.place <= eco.placementMultiplier.Length
+                ? eco.placementMultiplier[r.place - 1] : eco.placementMultiplier[eco.placementMultiplier.Length - 1] * 0.5f;
+            p.difficultyMult = eco.difficultyMultiplier[Mathf.Clamp(D.difficulty, 0, eco.difficultyMultiplier.Length - 1)];
+            p.repeatMult = eco.repeatDecay[Mathf.Clamp(rec.timesRaced, 0, eco.repeatDecay.Length - 1)];
+
+            p.basePrize = race.basePrizeUsd;
+            p.placement = Mathf.RoundToInt(race.basePrizeUsd * placeMult * p.difficultyMult * p.repeatMult);
+            if (r.setFastestLap) p.fastestLap = Mathf.RoundToInt(race.basePrizeUsd * eco.fastestLapBonusPct * p.repeatMult);
+            if (r.cleanRace && r.place <= 3) p.clean = Mathf.RoundToInt(race.basePrizeUsd * eco.cleanRacePct * p.repeatMult);
+            p.overtakes = Mathf.RoundToInt(Mathf.Min(r.overtakes, 10) * eco.overtakeBonusUsd * p.repeatMult);
+            if (r.place == 1 && rec.wins == 0) p.firstWin = Mathf.RoundToInt(race.basePrizeUsd * 0.25f);   // first-time win on a track
+
+            // Cup completion = a win on every race of the cup, paid once.
+            if (r.place == 1 && !D.cupsWon.Contains(race.cupId))
+            {
+                bool allOthersWon = eco.races.Where(x => x.cupId == race.cupId && x.id != race.id).All(x => D.Record(x.id).wins > 0);
+                if (allOthersWon) { p.cupCompleted = true; p.cupBonus = eco.cupWinBonusUsd; }
+            }
+
+            p.total = Mathf.Max(0, p.placement + p.fastestLap + p.clean + p.overtakes + p.firstWin + p.cupBonus);
+            if (p.total == 0) p.total = Mathf.RoundToInt(race.basePrizeUsd * 0.02f);   // nobody leaves with nothing
+            return p;
+        }
+
+        /// <summary>Applies the payout, updates records, saves. Call exactly once per finished race.</summary>
+        public static Payout CompleteRace(RaceDef race, RaceResult r)
+        {
+            var p = CalculatePayout(race, r);
+            var rec = D.Record(race.id);
+            rec.timesRaced++;
+            if (r.place == 1) { rec.wins++; D.totalWins++; }
+            if (r.raceTime > 0f && (rec.bestRaceTime <= 0f || r.raceTime < rec.bestRaceTime)) rec.bestRaceTime = r.raceTime;
+            if (r.bestLap > 0f && (rec.bestLapTime <= 0f || r.bestLap < rec.bestLapTime)) rec.bestLapTime = r.bestLap;
+            if (p.cupCompleted) D.cupsWon.Add(race.cupId);
+
+            int bal0 = Balance;
+            D.balance = bal0 + p.total;
+            D.totalEarned += p.total;
+            SyncGuard();
+            SaveSystem.Save();
+            BalanceChanged?.Invoke();
+            return p;
+        }
+    }
+}
+
+// ===================== PlayerInput.cs =====================
+namespace Racing.Vehicles
+{
+    /// <summary>
+    /// Keyboard / gamepad on desktop, tilt steering + touch pedals on Android.
+    /// Uses the legacy Input Manager (Project Settings > Player > Active Input Handling = Both or Old).
+    /// Touch layout: left 30% of screen = brake/reverse, right 30% = throttle, middle-bottom = handbrake.
+    /// </summary>
+    [RequireComponent(typeof(VehicleController))]
+    public class PlayerInput : MonoBehaviour
+    {
+        public float tiltSensitivity = 2.2f;
+        public float tiltDeadzone = 0.04f;
+        VehicleController car;
+        float steerSmoothed;
+
+        void Awake() { car = GetComponent<VehicleController>(); }
+
+        void Update()
+        {
+            float throttle = 0f, brake = 0f, steer = 0f, hand = 0f;
+
+            if (Application.isMobilePlatform)
+            {
+                float tilt = Input.acceleration.x;
+                if (Mathf.Abs(tilt) < tiltDeadzone) tilt = 0f;
+                steer = Mathf.Clamp(tilt * tiltSensitivity, -1f, 1f);
+
+                for (int i = 0; i < Input.touchCount; i++)
+                {
+                    Touch t = Input.GetTouch(i);
+                    if (t.phase == TouchPhase.Ended || t.phase == TouchPhase.Canceled) continue;
+                    float nx = t.position.x / Screen.width;
+                    float ny = t.position.y / Screen.height;
+                    if (nx > 0.70f) throttle = 1f;
+                    else if (nx < 0.30f) brake = 1f;
+                    else if (ny < 0.35f) hand = 1f;
+                }
+            }
+            else
+            {
+                float v = Input.GetAxisRaw("Vertical");
+                throttle = Mathf.Max(0f, v);
+                brake = Mathf.Max(0f, -v);
+                steer = Input.GetAxisRaw("Horizontal");
+                hand = Input.GetKey(KeyCode.Space) ? 1f : 0f;
+                if (Input.GetKeyDown(KeyCode.E)) car.engine.ShiftUp();
+                if (Input.GetKeyDown(KeyCode.Q)) car.engine.ShiftDown();
+                if (Input.GetKeyDown(KeyCode.M)) car.engine.Automatic = !car.engine.Automatic;
+            }
+
+            // Smoothing so digital input doesn't feel jerky; self-centres when released.
+            float rate = Mathf.Abs(steer) > 0.01f ? 4f : 7f;
+            steerSmoothed = Mathf.MoveTowards(steerSmoothed, steer, rate * Time.deltaTime);
+
+            car.input = new VehicleInput { throttle = throttle, brake = brake, steer = steerSmoothed, handbrake = hand };
+        }
+    }
+}
+
+// ===================== Powertrain.cs =====================
+namespace Racing.Vehicles
+{
+    /// <summary>Engine, clutch-less gearbox with shift cut, and torque split. All values from CarSpec.</summary>
+    public class Powertrain
+    {
+        readonly CarSpec spec;
+        public float Rpm { get; private set; }
+        public int Gear { get; set; } = 1;         // -1 reverse, 0 neutral, 1..n
+        public bool Automatic = true;
+        public bool RevLimiting { get; private set; }
+
+        float shiftTimer;
+        float throttleSmoothed;
+
+        public Powertrain(CarSpec spec) { this.spec = spec; Rpm = spec.idleRpm; }
+
+        public float TorqueAt(float rpm)
+        {
+            var r = spec.torqueRpm; var t = spec.torqueNm;
+            if (rpm <= r[0]) return t[0];
+            for (int i = 1; i < r.Length; i++)
+                if (rpm <= r[i])
+                    return Mathf.Lerp(t[i - 1], t[i], Mathf.InverseLerp(r[i - 1], r[i], rpm));
+            return t[t.Length - 1];
+        }
+
+        public float GearRatio
+        {
+            get
+            {
+                if (Gear == 0) return 0f;
+                if (Gear < 0) return -spec.reverseRatio;
+                return spec.gearRatios[Mathf.Clamp(Gear - 1, 0, spec.gearRatios.Length - 1)];
+            }
+        }
+
+        public void ShiftUp()   { if (Gear < spec.gearRatios.Length && shiftTimer <= 0f) StartShift(Gear + 1); }
+        public void ShiftDown() { if (Gear > 1 && shiftTimer <= 0f) StartShift(Gear - 1); }
+        public void SetReverse(bool on) { if (on && Gear > 0) { Gear = -1; } else if (!on && Gear < 0) { Gear = 1; } }
+
+        void StartShift(int g) { Gear = g; shiftTimer = spec.shiftTime; }
+
+        /// <summary>Advance the engine one physics step; returns torque delivered to the driveshaft (Nm).</summary>
+        public float Step(float dt, float throttleInput, float drivenWheelOmega)
+        {
+            throttleSmoothed = Mathf.MoveTowards(throttleSmoothed, throttleInput, dt * 6f);
+            shiftTimer = Mathf.Max(0f, shiftTimer - dt);
+
+            float ratio = Mathf.Abs(GearRatio) * spec.finalDrive;
+            float wheelRpm = Mathf.Abs(drivenWheelOmega) * 60f / (2f * Mathf.PI);
+            float targetRpm = ratio > 0.001f ? wheelRpm * ratio : spec.idleRpm;
+            targetRpm = Mathf.Max(spec.idleRpm, targetRpm);
+            Rpm = Mathf.Lerp(Rpm, targetRpm, 1f - Mathf.Exp(-25f * dt));
+
+            if (Automatic && Gear > 0 && shiftTimer <= 0f)
+            {
+                if (Rpm > spec.redlineRpm * 0.93f && Gear < spec.gearRatios.Length) ShiftUp();
+                else if (Rpm < spec.redlineRpm * 0.45f && Gear > 1) ShiftDown();
+            }
+
+            RevLimiting = Rpm >= spec.redlineRpm;
+            float torque;
+            if (RevLimiting) torque = 0f;
+            else if (throttleSmoothed > 0.01f) torque = TorqueAt(Rpm) * throttleSmoothed;
+            else torque = -spec.engineBrakeNm * Mathf.InverseLerp(spec.idleRpm, spec.redlineRpm, Rpm);
+
+            if (shiftTimer > 0f) torque = Mathf.Min(torque, 0f);  // torque cut during shifts
+
+            float signedRatio = GearRatio * spec.finalDrive * spec.drivetrainEfficiency;
+            return torque * signedRatio;   // total wheel torque, split by the caller
+        }
+    }
+}
+
+// ===================== TireModel.cs =====================
+namespace Racing.Vehicles
+{
+    /// <summary>
+    /// Pacejka "Magic Formula" tire with a friction ellipse so braking/accelerating
+    /// and cornering share one grip budget.
+    /// </summary>
+    public static class TireModel
+    {
+        // F = D * sin(C * atan(B*x - E*(B*x - atan(B*x))))
+        public static float Magic(float x, float B, float C, float E)
+        {
+            float bx = B * x;
+            return Mathf.Sin(C * Mathf.Atan(bx - E * (bx - Mathf.Atan(bx))));
+        }
+
+        /// <param name="slipRatio">longitudinal slip, roughly -1..1</param>
+        /// <param name="slipAngle">radians</param>
+        /// <param name="load">vertical load in Newtons</param>
+        /// <param name="mu">peak friction coefficient (surface * tire)</param>
+        public static void Forces(float slipRatio, float slipAngle, float load, float mu,
+                                  float B, float C, float E, out float fx, out float fy)
+        {
+            if (load <= 0f) { fx = 0f; fy = 0f; return; }
+
+            // Slight load sensitivity: grip per Newton falls as load rises.
+            float loadFactor = Mathf.Pow(Mathf.Max(load, 1f) / 4000f, -0.08f);
+            float peak = mu * load * loadFactor;
+
+            // Normalise slip so peak sits near the same value on both axes.
+            float sx = slipRatio / 0.12f;          // peak longitudinal grip near 12% slip
+            float sy = slipAngle / 0.14f;          // peak lateral grip near 8 degrees
+
+            float combined = Mathf.Sqrt(sx * sx + sy * sy);
+            if (combined < 1e-5f) { fx = 0f; fy = 0f; return; }
+
+            float mag = Magic(combined * 0.12f, B, C, E) * peak;
+            fx = mag * (sx / combined);
+            fy = -mag * (sy / combined);   // opposes the slip direction
+        }
+    }
+}
+
+// ===================== VehicleController.cs =====================
+namespace Racing.Vehicles
+{
+    public struct VehicleInput
+    {
+        public float throttle;   // 0..1
+        public float brake;      // 0..1
+        public float steer;      // -1..1
+        public float handbrake;  // 0..1
+    }
+
+    /// <summary>
+    /// Raycast-suspension rigid-body car. Spring-damper suspension, Pacejka tires on a friction ellipse,
+    /// weight transfer emerging from the rigid body, aero drag/downforce, FWD/RWD/AWD with open/LSD/locked diffs.
+    /// Runs entirely in FixedUpdate so it is independent of render frame rate.
+    /// </summary>
+    [RequireComponent(typeof(Rigidbody))]
+    public class VehicleController : MonoBehaviour
+    {
+        public const float WheelInertia = 1.6f;   // kg m^2
+        const float AirDensity = 1.225f;
+
+        public CarSpec spec;
+        public VehicleInput input;
+        public bool tractionControl = true;
+        public bool abs = true;
+        public bool steerAssist = true;
+
+        public Rigidbody rb { get; private set; }
+        public Powertrain engine { get; private set; }
+        public float SpeedMs { get; private set; }
+        public float SpeedKmh => SpeedMs * 3.6f;
+        public bool Grounded { get; private set; }
+        public int HeavyHits { get; private set; }
+
+        public class Wheel
+        {
+            public Transform visual;
+            public Vector3 mount;
+            public bool front, left;
+            public float omega, spinAngle, compression, prevCompression, steerAngle;
+            public float slipRatio, slipAngle, load, contactDistance;
+            public bool grounded;
+            public Collider lastCollider;
+            public float lastMu = 1f;
+        }
+
+        public readonly Wheel[] wheels = new Wheel[4]; // 0 FL, 1 FR, 2 RL, 3 RR
+        float steerCurrent;
+        float wheelRadius, travel;
+
+        public void Init(CarSpec s, Transform[] visuals)
+        {
+            spec = s;
+            rb = GetComponent<Rigidbody>();
+            rb.mass = s.massKg;
+            rb.interpolation = RigidbodyInterpolation.Interpolate;
+            rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
+            rb.centerOfMass = new Vector3(0f, s.comHeight - 0.45f, 0f);
+            float ixz = s.massKg * (s.trackWidth * s.trackWidth + s.wheelbase * s.wheelbase) / 12f;
+            rb.inertiaTensor = new Vector3(ixz * 0.9f, ixz * 1.1f, ixz * 0.7f);
+
+            engine = new Powertrain(s);
+            wheelRadius = s.wheelRadius;
+            travel = s.suspensionTravel;
+
+            float fz = s.wheelbase * (1f - s.comForwardBias);
+            float rz = -s.wheelbase * s.comForwardBias;
+            for (int i = 0; i < 4; i++)
+            {
+                bool front = i < 2, left = (i % 2) == 0;
+                wheels[i] = new Wheel
+                {
+                    visual = (visuals != null && i < visuals.Length) ? visuals[i] : null,
+                    front = front,
+                    left = left,
+                    mount = new Vector3(left ? -s.trackWidth * 0.5f : s.trackWidth * 0.5f, 0f, front ? fz : rz)
+                };
+            }
+        }
+
+        public void ResetTo(Vector3 pos, Quaternion rot)
+        {
+            rb.velocity = Vector3.zero; rb.angularVelocity = Vector3.zero;
+            transform.SetPositionAndRotation(pos, rot);
+            foreach (var w in wheels) { w.omega = 0f; w.compression = 0f; w.prevCompression = 0f; }
+            engine.Gear = 1;
+        }
+
+        void FixedUpdate()
+        {
+            if (spec == null) return;
+            float dt = Time.fixedDeltaTime;
+            Vector3 vel = rb.velocity;
+            SpeedMs = vel.magnitude;
+            float fwdSpeed = Vector3.Dot(vel, transform.forward);
+
+            // --- pedal logic incl. reverse -------------------------------------------------
+            float engineThrottle = input.throttle;
+            float brakeIn = input.brake;
+            if (engine.Gear >= 0)
+            {
+                if (input.brake > 0.1f && input.throttle < 0.1f && fwdSpeed < 0.6f)
+                    engine.SetReverse(true);
+            }
+            if (engine.Gear < 0)
+            {
+                if (input.throttle > 0.1f && fwdSpeed > -0.6f) engine.SetReverse(false);
+                else { engineThrottle = input.brake; brakeIn = fwdSpeed < -0.6f ? input.throttle : 0f; }
+            }
+
+            // --- steering ------------------------------------------------------------------
+            float speedFactor = 1f / (1f + Mathf.Pow(SpeedMs / Mathf.Max(spec.steerSpeedFalloff, 1f), 2f));
+            float target = input.steer * spec.maxSteerDeg * speedFactor;
+            if (steerAssist && SpeedMs > 6f)
+            {
+                float beta = Vector3.SignedAngle(transform.forward, vel, Vector3.up);  // body slip
+                target += Mathf.Clamp(beta * 0.6f, -spec.maxSteerDeg * 0.5f, spec.maxSteerDeg * 0.5f) * Mathf.Abs(Mathf.Sign(fwdSpeed));
+            }
+            target = Mathf.Clamp(target, -spec.maxSteerDeg, spec.maxSteerDeg);
+            steerCurrent = Mathf.MoveTowards(steerCurrent, target, 220f * dt);
+
+            // --- suspension + tires --------------------------------------------------------
+            int grounded = 0;
+            for (int i = 0; i < 4; i++) { SuspensionAndTire(wheels[i], dt, engineThrottle, brakeIn, fwdSpeed); if (wheels[i].grounded) grounded++; }
+            Grounded = grounded > 0;
+            ApplyAntiRoll(wheels[0], wheels[1]);
+            ApplyAntiRoll(wheels[2], wheels[3]);
+
+            // --- drivetrain ----------------------------------------------------------------
+            DriveWheels(dt, engineThrottle);
+
+            // --- aero ----------------------------------------------------------------------
+            float q = 0.5f * AirDensity * SpeedMs * SpeedMs;
+            if (SpeedMs > 0.1f) rb.AddForce(-vel.normalized * q * spec.cd * spec.frontalArea);
+            rb.AddForce(-transform.up * q * spec.cl * spec.frontalArea);
+
+            // --- stability clamps (avoid launches from small bumps) -----------------------
+            Vector3 av = rb.angularVelocity;
+            if (av.magnitude > 7f) rb.angularVelocity = av.normalized * 7f;
+            if (rb.velocity.y > 9f) { var v = rb.velocity; v.y = 9f; rb.velocity = v; }
+        }
+
+        void SuspensionAndTire(Wheel w, float dt, float throttle, float brakeIn, float fwdSpeed)
+        {
+            Vector3 origin = transform.TransformPoint(w.mount);
+            float rayLen = travel + wheelRadius;
+            w.steerAngle = w.front ? steerCurrent : 0f;
+
+            if (!Physics.Raycast(origin, -transform.up, out RaycastHit hit, rayLen, ~0, QueryTriggerInteraction.Ignore)
+                || hit.rigidbody == rb)
+            {
+                w.grounded = false; w.load = 0f; w.compression = 0f; w.prevCompression = 0f; w.slipRatio = 0f; w.slipAngle = 0f;
+                w.contactDistance = rayLen;
+                w.omega *= (1f - 0.1f * dt);
+                return;
+            }
+
+            w.grounded = true;
+            w.contactDistance = hit.distance;
+            w.prevCompression = w.compression;
+            w.compression = Mathf.Clamp(rayLen - hit.distance, 0f, travel);
+            float compVel = (w.compression - w.prevCompression) / dt;
+
+            float damper = compVel > 0f ? spec.damperBump : spec.damperRebound;
+            float fSusp = Mathf.Max(0f, spec.springRate * w.compression + damper * compVel);
+            w.load = fSusp;
+
+            Vector3 up = hit.normal;
+            rb.AddForceAtPosition(up * fSusp, hit.point);
+
+            // Surface grip
+            if (hit.collider != w.lastCollider)
+            {
+                w.lastCollider = hit.collider;
+                var tag = hit.collider.GetComponent<SurfaceTag>();
+                w.lastMu = tag != null ? tag.grip : 1f;
+            }
+
+            // Wheel frame
+            Quaternion steerRot = Quaternion.AngleAxis(w.steerAngle, transform.up);
+            Vector3 wFwd = Vector3.ProjectOnPlane(steerRot * transform.forward, up).normalized;
+            Vector3 wRight = Vector3.Cross(up, wFwd);
+            Vector3 pv = rb.GetPointVelocity(hit.point);
+            float vLong = Vector3.Dot(pv, wFwd);
+            float vLat = Vector3.Dot(pv, wRight);
+
+            // Slip
+            float denom = Mathf.Max(Mathf.Abs(vLong), 1.5f);
+            w.slipRatio = Mathf.Clamp((w.omega * wheelRadius - vLong) / denom, -1.5f, 1.5f);
+            w.slipAngle = Mathf.Atan2(vLat, Mathf.Max(Mathf.Abs(vLong), 0.8f));
+
+            float gripScale = w.front ? spec.frontGripScale : spec.rearGripScale;
+            TireModel.Forces(w.slipRatio, w.slipAngle, fSusp, spec.tireMu * w.lastMu * gripScale,
+                             spec.tireB, spec.tireC, spec.tireE, out float fx, out float fy);
+
+            // Low-speed stabilisation: never let lateral force reverse the sideways velocity in one step.
+            float wheelMass = rb.mass * 0.25f;
+            float maxFy = wheelMass * Mathf.Abs(vLat) / dt;
+            fy = Mathf.Clamp(fy, -maxFy, maxFy);
+
+            rb.AddForceAtPosition(wFwd * fx + wRight * fy, hit.point);
+
+            // Braking torque on the wheel
+            float biasF = spec.brakeBiasFront;
+            float brakeShare = w.front ? biasF * 0.5f : (1f - biasF) * 0.5f;
+            float brakeT = brakeIn * spec.brakeTorque * brakeShare * 2f;
+            if (abs && brakeIn > 0.05f && w.slipRatio < -0.18f) brakeT *= 0.45f;   // ABS pulse
+            if (!w.front && input.handbrake > 0.1f) brakeT = spec.brakeTorque * 2f;   // handbrake locks the rear
+
+            // Integrate wheel spin (drive torque is applied in DriveWheels via w.omega)
+            w.omega -= (fx * wheelRadius) / WheelInertia * dt;
+            if (brakeT > 0f)
+            {
+                float dOmega = brakeT / WheelInertia * dt;
+                if (Mathf.Abs(w.omega) <= dOmega) w.omega = 0f; else w.omega -= Mathf.Sign(w.omega) * dOmega;
+            }
+        }
+
+        void ApplyAntiRoll(Wheel l, Wheel r)
+        {
+            float travelL = l.grounded ? l.compression : 0f;
+            float travelR = r.grounded ? r.compression : 0f;
+            float force = (travelL - travelR) * spec.antiRoll;
+            if (l.grounded) rb.AddForceAtPosition(-transform.up * force, transform.TransformPoint(l.mount));
+            if (r.grounded) rb.AddForceAtPosition(transform.up * force, transform.TransformPoint(r.mount));
+        }
+
+        void DriveWheels(float dt, float throttle)
+        {
+            Wheel[] driven;
+            switch (spec.drive)
+            {
+                case DriveLayout.FWD: driven = new[] { wheels[0], wheels[1] }; break;
+                case DriveLayout.RWD: driven = new[] { wheels[2], wheels[3] }; break;
+                default: driven = wheels; break;
+            }
+            float avgOmega = 0f; foreach (var w in driven) avgOmega += w.omega; avgOmega /= driven.Length;
+
+            // Traction control: cut throttle if any driven wheel is spinning too much.
+            float tcThrottle = throttle;
+            if (tractionControl)
+            {
+                float maxSlip = 0f;
+                foreach (var w in driven) if (w.grounded) maxSlip = Mathf.Max(maxSlip, w.slipRatio);
+                if (maxSlip > 0.18f) tcThrottle *= Mathf.Clamp01(1f - (maxSlip - 0.18f) * 4f);
+            }
+
+            float total = engine.Step(dt, tcThrottle, avgOmega);
+
+            if (spec.drive == DriveLayout.AWD)
+            {
+                float front = total * spec.frontTorqueSplit, rear = total - front;
+                ApplyAxleTorque(wheels[0], wheels[1], front, dt);
+                ApplyAxleTorque(wheels[2], wheels[3], rear, dt);
+            }
+            else if (spec.drive == DriveLayout.FWD) ApplyAxleTorque(wheels[0], wheels[1], total, dt);
+            else ApplyAxleTorque(wheels[2], wheels[3], total, dt);
+        }
+
+        void ApplyAxleTorque(Wheel l, Wheel r, float axleTorque, float dt)
+        {
+            float tl = axleTorque * 0.5f, tr = axleTorque * 0.5f;
+            if (spec.diff == DiffType.LimitedSlip)
+            {
+                float delta = Mathf.Clamp((l.omega - r.omega) * 40f, -Mathf.Abs(axleTorque) * 0.4f, Mathf.Abs(axleTorque) * 0.4f);
+                tl -= delta; tr += delta;
+            }
+            l.omega += tl / WheelInertia * dt;
+            r.omega += tr / WheelInertia * dt;
+            if (spec.diff == DiffType.Locked) { float m = (l.omega + r.omega) * 0.5f; l.omega = m; r.omega = m; }
+        }
+
+        void LateUpdate()
+        {
+            if (spec == null) return;
+            foreach (var w in wheels)
+            {
+                if (w.visual == null) continue;
+                float drop = (w.grounded ? w.contactDistance : travel + wheelRadius) - wheelRadius;
+                w.visual.position = transform.TransformPoint(w.mount) - transform.up * drop;
+                w.spinAngle += w.omega * Mathf.Rad2Deg * Time.deltaTime;
+                w.visual.rotation = transform.rotation * Quaternion.Euler(0f, w.steerAngle, 0f) * Quaternion.Euler(w.spinAngle, 0f, 0f);
+            }
+        }
+
+        void OnCollisionEnter(Collision c)
+        {
+            if (c.impulse.magnitude > rb.mass * 1.5f) HeavyHits++;
+        }
+
+        /// <summary>True when a tire is skidding (for smoke/squeal VFX/SFX).</summary>
+        public bool IsSkidding(int wheelIndex)
+        {
+            var w = wheels[wheelIndex];
+            return w.grounded && (Mathf.Abs(w.slipRatio) > 0.25f || Mathf.Abs(w.slipAngle) > 0.22f);
+        }
+    }
+
+    /// <summary>Attach to road/grass/gravel colliders. grip multiplies the tire friction coefficient.</summary>
+    public class SurfaceTag : MonoBehaviour
+    {
+        public string surface = "asphalt";
+        [Range(0.1f, 1.2f)] public float grip = 1f;
+    }
+}
+
+// ===================== AIDriver.cs =====================
+namespace Racing.Race
+{
+    /// <summary>
+    /// AI uses the same VehicleController physics as the player. It follows the centreline with a
+    /// look-ahead braking profile computed from curvature and tire grip, plus simple avoidance.
+    /// Difficulty changes: braking aggression, throttle aggression, mistake rate. Rubber-banding is capped at +/-4%.
+    /// </summary>
+    [RequireComponent(typeof(VehicleController))]
+    public class AIDriver : MonoBehaviour
+    {
+        public float skill = 0.6f;           // 0..1
+        VehicleController car;
+        Racer racer;
+        Track track;
+        int hint;
+        float laneOffset, mistakeTimer, mistakeSteer, nextMistakeIn;
+        System.Random rnd;
+
+        public void Setup(Track t, float skill, Racer r, int seed)
+        {
+            track = t; this.skill = Mathf.Clamp01(skill); racer = r; car = GetComponent<VehicleController>();
+            car.steerAssist = false; car.tractionControl = true; car.abs = true;
+            rnd = new System.Random(seed);
+            nextMistakeIn = 4f + (float)rnd.NextDouble() * 8f;
+            hint = track.NearestSample(transform.position, 0, track.center.Length / 2);
+        }
+
+        void FixedUpdate()
+        {
+            if (car == null || car.spec == null) return;
+            var rm = RaceManager.Instance;
+            if (rm == null || !rm.Running) { car.input = new VehicleInput { brake = 1f, handbrake = 1f }; return; }
+            float dt = Time.fixedDeltaTime;
+
+            hint = track.NearestSample(transform.position, hint, 30);
+            float speed = car.SpeedMs;
+            var spec = car.spec;
+
+            // ----- steering target ------------------------------------------------------------
+            float look = Mathf.Lerp(9f, 48f, Mathf.Clamp01(speed / 70f));
+            int la = hint + Mathf.Max(2, Mathf.RoundToInt(look / track.sampleSpacing));
+            Vector3 target = track.center[track.Wrap(la)] + track.Right(la) * laneOffset;
+            Vector3 local = transform.InverseTransformPoint(target);
+            float angle = Mathf.Atan2(local.x, Mathf.Max(local.z, 0.5f)) * Mathf.Rad2Deg;
+            float sf = 1f / (1f + Mathf.Pow(speed / Mathf.Max(spec.steerSpeedFalloff, 1f), 2f));
+            float steer = Mathf.Clamp(angle / (spec.maxSteerDeg * sf) * 1.3f, -1f, 1f);
+
+            // ----- mistakes (more frequent on low skill) --------------------------------------
+            nextMistakeIn -= dt;
+            if (nextMistakeIn <= 0f)
+            {
+                nextMistakeIn = 3f + (float)rnd.NextDouble() * 9f;
+                if (rnd.NextDouble() < (1f - skill) * 0.5f) { mistakeTimer = 0.45f; mistakeSteer = ((float)rnd.NextDouble() - 0.5f) * 0.7f; }
+            }
+            if (mistakeTimer > 0f) { mistakeTimer -= dt; steer = Mathf.Clamp(steer + mistakeSteer, -1f, 1f); }
+
+            // ----- target speed: look-ahead braking profile -----------------------------------
+            float mu = spec.tireMu * Mathf.Lerp(0.70f, 0.92f, skill);
+            float aBrake = mu * 9.81f * Mathf.Lerp(0.55f, 0.80f, skill);
+            float desired = 90f;
+            float spacing = track.sampleSpacing;
+            for (int i = 0; i < 28; i++)
+            {
+                int idx = track.Wrap(hint + i);
+                float d = i * spacing;
+                float k = Mathf.Max(track.curvature[idx], 0.0008f);
+                float vCorner = Mathf.Sqrt(mu * 9.81f / k);
+                desired = Mathf.Min(desired, Mathf.Sqrt(vCorner * vCorner + 2f * aBrake * d));
+            }
+            // limited, documented rubber-banding
+            if (RaceManager.Instance.Player != null)
+            {
+                float gap = Mathf.Clamp((RaceManager.Instance.Player.progress - racer.progress) / 10f, -1f, 1f);
+                desired *= 1f + gap * 0.04f;
+            }
+
+            // ----- pedals ---------------------------------------------------------------------
+            float err = desired - speed;
+            float throttle = Mathf.Clamp01(err / 4f), brake = Mathf.Clamp01(-err / 5f);
+            throttle *= Mathf.Lerp(1f, Mathf.Lerp(0.55f, 0.85f, skill), Mathf.Abs(steer));
+            if (brake > 0.05f) throttle = 0f;
+
+            // ----- avoidance ------------------------------------------------------------------
+            Vector3 origin = transform.position + transform.forward * (spec.wheelbase * 0.5f + 0.7f) + Vector3.up * 0.35f;
+            float target_off = 0f;
+            if (UnityEngine.Physics.Raycast(origin, transform.forward, out RaycastHit hit, 16f) && hit.collider.attachedRigidbody != null
+                && hit.collider.attachedRigidbody != car.rb)
+            {
+                float side = Vector3.Dot(hit.point - transform.position, transform.right);
+                target_off = Mathf.Clamp(laneOffset + (side > 0f ? -1f : 1f) * 3.2f, -track.width * 0.35f, track.width * 0.35f);
+                if (hit.distance < 7f && brake < 0.3f && speed > 12f) brake = Mathf.Max(brake, 0.25f * (1f - skill));
+            }
+            laneOffset = Mathf.MoveTowards(laneOffset, target_off, dt * 3.5f);
+
+            car.input = new VehicleInput { throttle = throttle, brake = brake, steer = steer, handbrake = 0f };
+        }
+    }
+}
+
+// ===================== CarFactory.cs =====================
+namespace Racing.Race
+{
+    /// <summary>
+    /// Builds a drivable placeholder car (box body + 4 cylinder wheels) from a CarSpec so the project
+    /// runs with zero art assets. To use real art, replace the visuals and keep VehicleController + wheel pivots.
+    /// </summary>
+    public static class CarFactory
+    {
+        static readonly Color[] Palette =
+        {
+            new Color(0.85f, 0.15f, 0.15f), new Color(0.15f, 0.35f, 0.85f), new Color(0.9f, 0.75f, 0.1f),
+            new Color(0.2f, 0.7f, 0.35f),   new Color(0.6f, 0.6f, 0.65f),  new Color(0.9f, 0.45f, 0.1f), new Color(0.55f, 0.2f, 0.75f)
+        };
+
+        public static VehicleController Build(CarSpec spec, int colorIndex, string name)
+        {
+            var go = new GameObject(name);
+            var rb = go.AddComponent<Rigidbody>();
+            rb.drag = 0f; rb.angularDrag = 0.05f;
+
+            var col = go.AddComponent<BoxCollider>();
+            col.size = new Vector3(spec.trackWidth + 0.3f, 0.55f, spec.wheelbase + 1.0f);
+            col.center = new Vector3(0f, 0.25f, 0f);
+            col.material = new PhysicMaterial("car") { bounciness = 0f, dynamicFriction = 0.2f, staticFriction = 0.2f, frictionCombine = PhysicMaterialCombine.Minimum };
+
+            Color c = Palette[Mathf.Abs(colorIndex) % Palette.Length];
+            var body = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            body.transform.SetParent(go.transform, false);
+            body.transform.localPosition = new Vector3(0f, 0.2f, 0f);
+            body.transform.localScale = new Vector3(spec.trackWidth + 0.2f, 0.5f, spec.wheelbase + 1.0f);
+            Object.Destroy(body.GetComponent<Collider>());
+            body.GetComponent<Renderer>().material = Track.Mat(c);
+
+            var cabin = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            cabin.transform.SetParent(go.transform, false);
+            cabin.transform.localPosition = new Vector3(0f, 0.65f, -0.1f);
+            cabin.transform.localScale = new Vector3(spec.trackWidth - 0.15f, 0.4f, spec.wheelbase * 0.5f);
+            Object.Destroy(cabin.GetComponent<Collider>());
+            cabin.GetComponent<Renderer>().material = Track.Mat(c * 0.6f);
+
+            var pivots = new Transform[4];
+            for (int i = 0; i < 4; i++)
+            {
+                var pivot = new GameObject("Wheel" + i).transform;      // driven by VehicleController (not parented to the body)
+                var mesh = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+                mesh.transform.SetParent(pivot, false);
+                mesh.transform.localRotation = Quaternion.Euler(0f, 0f, 90f);
+                mesh.transform.localScale = new Vector3(spec.wheelRadius * 2f, 0.12f, spec.wheelRadius * 2f);
+                Object.Destroy(mesh.GetComponent<Collider>());
+                mesh.GetComponent<Renderer>().material = Track.Mat(new Color(0.07f, 0.07f, 0.08f));
+                pivot.SetParent(go.transform.parent, false);
+                pivots[i] = pivot;
+            }
+
+            var vc = go.AddComponent<VehicleController>();
+            vc.Init(spec, pivots);
+            foreach (var p in pivots) p.SetParent(go.transform, true);   // keep them with the car; world pose set each frame
+            return vc;
+        }
+    }
+}
+
+// ===================== ChaseCamera.cs =====================
+namespace Racing.Race
+{
+    public class ChaseCamera : MonoBehaviour
+    {
+        public Transform target;
+        public float distance = 7.5f, height = 2.8f, followSpeed = 6f;
+        Vector3 smoothForward = Vector3.forward;
+
+        void LateUpdate()
+        {
+            if (target == null) return;
+            Vector3 f = target.forward; f.y = 0f; f.Normalize();
+            smoothForward = Vector3.Slerp(smoothForward, f, 1f - Mathf.Exp(-followSpeed * Time.deltaTime));
+            Vector3 desired = target.position - smoothForward * distance + Vector3.up * height;
+            transform.position = Vector3.Lerp(transform.position, desired, 1f - Mathf.Exp(-10f * Time.deltaTime));
+            transform.rotation = Quaternion.LookRotation((target.position + Vector3.up * 1f) - transform.position, Vector3.up);
+        }
+    }
+}
+
+// ===================== RaceManager.cs =====================
+namespace Racing.Race
+{
+    public enum RaceState { Idle, Countdown, Running, Finished }
+
+    /// <summary>Owns one race: builds track + cars, runs countdown, ranks racers, pays out rewards offline.</summary>
+    public class RaceManager : MonoBehaviour
+    {
+        public static RaceManager Instance { get; private set; }
+
+        public RaceState State { get; private set; } = RaceState.Idle;
+        public bool Running => State == RaceState.Running;
+        public float RaceTime { get; private set; }
+        public float CountdownLeft { get; private set; }
+        public Racer Player { get; private set; }
+        public readonly List<Racer> Racers = new List<Racer>();
+        public RaceDef Def { get; private set; }
+        public Track Track { get; private set; }
+        public Payout LastPayout { get; private set; }
+        public int PlayerPlace { get; private set; }
+        public bool PlayerSetFastestLap { get; private set; }
+
+        GameObject worldRoot;
+        int lastPlayerPlace;
+        float graceTimer;
+
+        void Awake() { Instance = this; }
+
+        public void StartRace(RaceDef def, CarSpec playerCar)
+        {
+            Cleanup();
+            Def = def;
+            worldRoot = new GameObject("RaceWorld");
+            Track = Track.Generate(def.trackSeed);
+            Track.Build(worldRoot.transform);
+
+            var db = GameDataLoader.Cars.cars;
+            var rnd = new System.Random(def.trackSeed * 7 + 3);
+            float aiSkill = Mathf.Clamp(def.aiSkill + (SaveSystem.Data.difficulty - 1) * 0.06f, 0.2f, 1f);
+
+            // Player on the last grid slot of the front rows; AI fill the rest.
+            int total = def.aiCount + 1;
+            int playerSlot = Mathf.Min(total - 1, 2);
+            int slot = 0;
+            for (int i = 0; i < total; i++)
+            {
+                bool isPlayer = i == playerSlot;
+                CarSpec spec = isPlayer ? playerCar : PickAiCar(db, rnd, aiSkill);
+                var vc = CarFactory.Build(spec, i, isPlayer ? "Player" : "AI_" + i);
+                vc.transform.SetParent(worldRoot.transform, false);
+                Track.GridSlot(slot++, out Vector3 pos, out Quaternion rot);
+                vc.transform.SetPositionAndRotation(pos, rot);
+
+                var racer = vc.gameObject.AddComponent<Racer>();
+                racer.Setup(vc, Track, def.laps, isPlayer, isPlayer ? "You" : "AI " + i);
+                Racers.Add(racer);
+
+                if (isPlayer)
+                {
+                    Player = racer;
+                    var sd = SaveSystem.Data;
+                    vc.tractionControl = sd.tractionControl; vc.abs = sd.abs; vc.engine.Automatic = sd.automatic;
+                    vc.gameObject.AddComponent<PlayerInput>();
+                    var cam = Camera.main != null ? Camera.main.gameObject : new GameObject("Main Camera", typeof(Camera), typeof(AudioListener));
+                    cam.tag = "MainCamera";
+                    var chase = cam.GetComponent<ChaseCamera>() ?? cam.AddComponent<ChaseCamera>();
+                    chase.target = vc.transform;
+                }
+                else
+                {
+                    var ai = vc.gameObject.AddComponent<AIDriver>();
+                    ai.Setup(Track, aiSkill + ((float)rnd.NextDouble() - 0.5f) * 0.1f, racer, rnd.Next());
+                }
+            }
+
+            State = RaceState.Countdown; CountdownLeft = 3.5f; RaceTime = 0f; lastPlayerPlace = total; graceTimer = 0f;
+        }
+
+        // Elite cars only appear against higher-skill fields; starter cars stay competitive in the early cups.
+        static CarSpec PickAiCar(CarSpec[] db, System.Random rnd, float skill)
+        {
+            Tier max = skill < 0.6f ? Tier.Starter : (skill < 0.85f ? Tier.Mid : Tier.Elite);
+            var pool = db.Where(c => c.tier <= max).ToArray();
+            return pool[rnd.Next(pool.Length)];
+        }
+
+        void FixedUpdate()
+        {
+            if (State == RaceState.Idle) return;
+            float dt = Time.fixedDeltaTime;
+
+            if (State == RaceState.Countdown)
+            {
+                CountdownLeft -= dt;
+                if (CountdownLeft <= 0f) State = RaceState.Running;
+                return;
+            }
+
+            if (State == RaceState.Running)
+            {
+                RaceTime += dt;
+                foreach (var r in Racers) { r.Tick(RaceTime); r.WatchStuck(dt); }
+                UpdatePositions();
+
+                if (Player.finished) FinishRace();
+            }
+        }
+
+        void UpdatePositions()
+        {
+            var ordered = Racers.OrderByDescending(r => r.progress).ToList();
+            for (int i = 0; i < ordered.Count; i++) ordered[i].place = i + 1;
+            if (RaceTime > 6f && Player.place < lastPlayerPlace) Player.overtakes += lastPlayerPlace - Player.place;
+            lastPlayerPlace = Player.place;
+        }
+
+        void FinishRace()
+        {
+            State = RaceState.Finished;
+            UpdatePositions();
+            PlayerPlace = Player.place;
+
+            float bestAi = Racers.Where(r => !r.isPlayer && r.bestLap > 0f).Select(r => r.bestLap).DefaultIfEmpty(float.MaxValue).Min();
+            PlayerSetFastestLap = Player.bestLap > 0f && Player.bestLap <= bestAi;
+
+            var result = new RaceResult
+            {
+                raceId = Def.id, place = PlayerPlace, raceTime = Player.finishTime, bestLap = Player.bestLap,
+                setFastestLap = PlayerSetFastestLap, cleanRace = Player.car.HeavyHits == 0, overtakes = Player.overtakes
+            };
+            LastPayout = EconomyManager.CompleteRace(Def, result);   // computed + saved locally, no network
+        }
+
+        public void RespawnPlayer() { if (Running && Player != null) Player.Respawn(); }
+
+        public void Cleanup()
+        {
+            Racers.Clear(); Player = null; State = RaceState.Idle;
+            if (worldRoot != null) Destroy(worldRoot);
+        }
+    }
+}
+
+// ===================== Racer.cs =====================
+namespace Racing.Race
+{
+    /// <summary>Per-car race state: ordered checkpoints (anti-shortcut), laps, timing, progress, respawn.</summary>
+    public class Racer : MonoBehaviour
+    {
+        public VehicleController car;
+        public bool isPlayer;
+        public string label;
+        public Track track;
+        public int totalLaps;
+
+        public int nextCp;
+        public int checkpointsPassed;      // total ordered checkpoints cleared since the start line
+        public int lap;                    // 1-based once the line is crossed
+        public bool started, finished;
+        public float finishTime, lapStartTime, bestLap;
+        public int place;
+        public int overtakes;
+        public float progress;             // ranking value
+        public readonly List<float> lapTimes = new List<float>();
+
+        Vector3 lastCpPos; Quaternion lastCpRot;
+        float stuckTimer, flipTimer, offTrackTimer;
+        int sampleHint;
+
+        public void Setup(VehicleController c, Track t, int laps, bool player, string name)
+        {
+            car = c; track = t; totalLaps = laps; isPlayer = player; label = name;
+            nextCp = 0; lap = 0; bestLap = 0f;
+            lastCpPos = c.transform.position; lastCpRot = c.transform.rotation;
+        }
+
+        public void Tick(float raceTime)
+        {
+            if (finished) return;
+            Vector3 pos = car.transform.position;
+            float radius = track.width * 1.15f;
+            Vector3 cpPos = track.CheckpointPos(nextCp);
+            float dist = Vector3.Distance(pos, cpPos);
+
+            if (dist < radius)
+            {
+                if (nextCp == 0)
+                {
+                    if (!started) { started = true; lap = 1; lapStartTime = raceTime; }
+                    else
+                    {
+                        float lt = raceTime - lapStartTime; lapTimes.Add(lt);
+                        if (bestLap <= 0f || lt < bestLap) bestLap = lt;
+                        lapStartTime = raceTime;
+                        if (lap >= totalLaps) { finished = true; finishTime = raceTime; }
+                        else lap++;
+                    }
+                }
+                checkpointsPassed++;
+                int idx = (nextCp * track.checkpointStride) % track.center.Length;
+                lastCpPos = track.center[idx] + Vector3.up * 0.9f;
+                lastCpRot = Quaternion.LookRotation(track.forward[idx], Vector3.up);
+                nextCp = (nextCp + 1) % track.CheckpointCount;
+                dist = Vector3.Distance(pos, track.CheckpointPos(nextCp));
+            }
+
+            float spacing = track.checkpointStride * track.sampleSpacing;
+            float frac = Mathf.Clamp01(1f - dist / spacing);
+            progress = finished ? 1_000_000f - finishTime : checkpointsPassed + frac;
+        }
+
+        /// <summary>Anti-stuck: flipped, motionless, or far off the road for too long -> back to the last checkpoint.</summary>
+        public void WatchStuck(float dt)
+        {
+            if (finished) return;
+            flipTimer = car.transform.up.y < 0.3f ? flipTimer + dt : 0f;
+            stuckTimer = car.SpeedMs < 1.2f ? stuckTimer + dt : 0f;
+
+            sampleHint = track.NearestSample(car.transform.position, sampleHint, 60);
+            float off = Vector3.Distance(car.transform.position, track.center[sampleHint]);
+            offTrackTimer = off > track.width * 4f ? offTrackTimer + dt : 0f;
+
+            if (flipTimer > 3f || stuckTimer > 6f || offTrackTimer > 4f) Respawn();
+        }
+
+        public void Respawn()
+        {
+            car.ResetTo(lastCpPos, lastCpRot);
+            flipTimer = stuckTimer = offTrackTimer = 0f;
+        }
+    }
+}
+
+// ===================== SaveCrypto.cs =====================
+namespace Racing.Save
+{
+    /// <summary>
+    /// AES-256-CBC encryption + HMAC-SHA256 (encrypt-then-MAC).
+    /// File layout: "RGS" | formatVersion(1) | IV(16) | HMAC(32) | ciphertext.
+    /// NOTE: the key ships inside the game, so this is a deterrent against casual editing, not a guarantee.
+    /// </summary>
+    public static class SaveCrypto
+    {
+        const byte FormatVersion = 1;
+        static readonly byte[] Magic = { (byte)'R', (byte)'G', (byte)'S' };
+
+        // Key material is split and XOR-masked so it never appears as one literal in the binary.
+        // Replace these arrays with your own random bytes before release (and keep them out of version control).
+        static readonly byte[] PartA = { 0x4F, 0xA1, 0x13, 0x9C, 0x72, 0xE0, 0x35, 0x58, 0xBD, 0x06, 0x91, 0x2A, 0xC4, 0x7F, 0x18, 0xD3 };
+        static readonly byte[] PartB = { 0x61, 0x0B, 0xF2, 0x84, 0x3D, 0x97, 0xAE, 0x40, 0x19, 0xCC, 0x55, 0xE8, 0x02, 0xB7, 0x6A, 0x2F };
+        static readonly byte[] Mask  = { 0x93, 0x2E, 0x7A, 0xC1, 0x08, 0xD5, 0x46, 0xBF, 0x31, 0xE7, 0x5C, 0x80, 0x1D, 0xF4, 0x69, 0xA2,
+                                         0x07, 0x8B, 0xD0, 0x3E, 0x62, 0xA9, 0x15, 0xFC, 0x48, 0x70, 0xBA, 0x26, 0xE1, 0x94, 0x5D, 0xC8 };
+
+        static byte[] DeriveKey(string purpose)
+        {
+            var raw = new byte[32];
+            for (int i = 0; i < 16; i++) { raw[i] = (byte)(PartA[i] ^ Mask[i]); raw[16 + i] = (byte)(PartB[i] ^ Mask[16 + i]); }
+            using (var kdf = new Rfc2898DeriveBytes(raw, Encoding.UTF8.GetBytes("racing-save-" + purpose), 2000, HashAlgorithmName.SHA256))
+                return kdf.GetBytes(32);
+        }
+
+        public static byte[] Seal(string plaintext)
+        {
+            byte[] encKey = DeriveKey("enc"), macKey = DeriveKey("mac");
+            using (var aes = Aes.Create())
+            {
+                aes.KeySize = 256; aes.Mode = CipherMode.CBC; aes.Padding = PaddingMode.PKCS7;
+                aes.Key = encKey; aes.GenerateIV();
+                byte[] cipher;
+                using (var enc = aes.CreateEncryptor())
+                {
+                    var data = Encoding.UTF8.GetBytes(plaintext);
+                    cipher = enc.TransformFinalBlock(data, 0, data.Length);
+                }
+                byte[] mac = Mac(macKey, aes.IV, cipher);
+                using (var ms = new MemoryStream())
+                {
+                    ms.Write(Magic, 0, 3); ms.WriteByte(FormatVersion);
+                    ms.Write(aes.IV, 0, 16); ms.Write(mac, 0, 32); ms.Write(cipher, 0, cipher.Length);
+                    return ms.ToArray();
+                }
+            }
+        }
+
+        /// <summary>Returns false (never throws) for tampered, truncated or foreign files.</summary>
+        public static bool TryOpen(byte[] file, out string plaintext)
+        {
+            plaintext = null;
+            try
+            {
+                if (file == null || file.Length < 3 + 1 + 16 + 32 + 16 || file.Length > 512 * 1024) return false;
+                if (file[0] != Magic[0] || file[1] != Magic[1] || file[2] != Magic[2] || file[3] != FormatVersion) return false;
+                var iv = new byte[16]; Buffer.BlockCopy(file, 4, iv, 0, 16);
+                var mac = new byte[32]; Buffer.BlockCopy(file, 20, mac, 0, 32);
+                var cipher = new byte[file.Length - 52]; Buffer.BlockCopy(file, 52, cipher, 0, cipher.Length);
+
+                if (!ConstantTimeEquals(mac, Mac(DeriveKey("mac"), iv, cipher))) return false;
+
+                using (var aes = Aes.Create())
+                {
+                    aes.KeySize = 256; aes.Mode = CipherMode.CBC; aes.Padding = PaddingMode.PKCS7;
+                    aes.Key = DeriveKey("enc"); aes.IV = iv;
+                    using (var dec = aes.CreateDecryptor())
+                        plaintext = Encoding.UTF8.GetString(dec.TransformFinalBlock(cipher, 0, cipher.Length));
+                }
+                return true;
+            }
+            catch { plaintext = null; return false; }
+        }
+
+        static byte[] Mac(byte[] key, byte[] iv, byte[] cipher)
+        {
+            using (var h = new HMACSHA256(key))
+            {
+                var buf = new byte[iv.Length + cipher.Length];
+                Buffer.BlockCopy(iv, 0, buf, 0, iv.Length); Buffer.BlockCopy(cipher, 0, buf, iv.Length, cipher.Length);
+                return h.ComputeHash(buf);
+            }
+        }
+
+        static bool ConstantTimeEquals(byte[] a, byte[] b)
+        {
+            if (a.Length != b.Length) return false;
+            int diff = 0; for (int i = 0; i < a.Length; i++) diff |= a[i] ^ b[i];
+            return diff == 0;
+        }
+    }
+}
+
+// ===================== SaveSystem.cs =====================
+namespace Racing.Save
+{
+    [Serializable]
+    public class RaceRecord
+    {
+        public string raceId;
+        public int timesRaced;
+        public int wins;
+        public float bestRaceTime;   // seconds, 0 = none
+        public float bestLapTime;
+    }
+
+    [Serializable]
+    public class SaveData
+    {
+        public int saveVersion = 1;
+        public int balance;
+        public int totalEarned;
+        public int totalSpent;
+        public int startingBalance;
+        public List<string> unlockedCars = new List<string>();
+        public string selectedCar = "";
+        public List<RaceRecord> records = new List<RaceRecord>();
+        public List<string> cupsWon = new List<string>();
+        public int totalWins;
+        public int difficulty = 1;       // 0 easy, 1 normal, 2 hard
+        public bool tractionControl = true;
+        public bool abs = true;
+        public bool automatic = true;
+        public float masterVolume = 1f;
+        public long lastSavedUtcTicks;
+
+        public RaceRecord Record(string id)
+        {
+            foreach (var r in records) if (r.raceId == id) return r;
+            var n = new RaceRecord { raceId = id }; records.Add(n); return n;
+        }
+    }
+
+    /// <summary>
+    /// Local, encrypted, signed, versioned save. Atomic writes (temp file then replace) with one backup.
+    /// Never throws to callers: a missing/corrupt/tampered file falls back to the backup, then to a fresh save.
+    /// There is deliberately NO export/import and no cloud path.
+    /// </summary>
+    public static class SaveSystem
+    {
+        public static SaveData Data { get; private set; }
+        public static string LoadMessage { get; private set; }   // show once in UI if non-null
+
+        static string Dir => Application.persistentDataPath;      // app-private storage
+        static string MainPath => Path.Combine(Dir, "profile.dat");
+        static string TmpPath => Path.Combine(Dir, "profile.tmp");
+        static string BakPath => Path.Combine(Dir, "profile.bak");
+
+        public static void Load()
+        {
+            LoadMessage = null;
+            if (TryRead(MainPath, out var d)) { Data = d; return; }
+            bool mainExisted = File.Exists(MainPath);
+            if (TryRead(BakPath, out d))
+            {
+                Data = d;
+                if (mainExisted) LoadMessage = "Your save could not be verified. The last backup was restored.";
+                Save();
+                return;
+            }
+            if (mainExisted || File.Exists(BakPath))
+                LoadMessage = "Your save file was damaged or modified, so a new profile was started.";
+            Data = NewProfile();
+            Save();
+        }
+
+        static SaveData NewProfile()
+        {
+            var d = new SaveData();
+            d.startingBalance = GameDataLoader.Economy.startingBalanceUsd;
+            d.balance = d.startingBalance;
+            return d;
+        }
+
+        public static void Save()
+        {
+            if (Data == null) return;
+            try
+            {
+                Data.lastSavedUtcTicks = DateTime.UtcNow.Ticks;
+                byte[] sealedBytes = SaveCrypto.Seal(JsonUtility.ToJson(Data));
+                Directory.CreateDirectory(Dir);
+                File.WriteAllBytes(TmpPath, sealedBytes);                     // 1. write temp
+                if (File.Exists(MainPath)) File.Copy(MainPath, BakPath, true); // 2. keep a backup of the previous good save
+                if (File.Exists(MainPath)) File.Delete(MainPath);
+                File.Move(TmpPath, MainPath);                                  // 3. swap in
+            }
+            catch (Exception e) { Debug.LogWarning("Save failed: " + e.Message); }
+        }
+
+        static bool TryRead(string path, out SaveData data)
+        {
+            data = null;
+            try
+            {
+                if (!File.Exists(path)) return false;
+                if (!SaveCrypto.TryOpen(File.ReadAllBytes(path), out string json)) return false;
+                var d = JsonUtility.FromJson<SaveData>(json);
+                if (d == null || !Validate(d)) return false;
+                data = d; return true;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>Never trust the file: reject impossible values instead of loading them.</summary>
+        static bool Validate(SaveData d)
+        {
+            if (d.saveVersion < 1 || d.saveVersion > 1) return false;
+            if (d.balance < 0 || d.totalEarned < 0 || d.totalSpent < 0) return false;
+            if (d.balance != d.startingBalance + d.totalEarned - d.totalSpent) return false;   // economy must reconcile
+            if (d.balance > 100_000_000) return false;
+            if (d.difficulty < 0 || d.difficulty > 2) return false;
+            if (d.unlockedCars == null || d.records == null || d.cupsWon == null) return false;
+            if (d.unlockedCars.Count > 64 || d.records.Count > 512) return false;
+
+            int spentCheck = 0;
+            for (int i = 0; i < d.unlockedCars.Count; i++)
+            {
+                var car = GameDataLoader.FindCar(d.unlockedCars[i]);
+                if (car == null) return false;
+                if (i == 0 && car.tier == Tier.Starter) continue;   // the first Starter car is the free pick
+                spentCheck += car.priceUsd;
+            }
+            if (spentCheck > d.totalSpent) return false;     // owning cars that were never paid for
+            if (!string.IsNullOrEmpty(d.selectedCar) && !d.unlockedCars.Contains(d.selectedCar)) return false;
+            foreach (var r in d.records)
+                if (r == null || r.timesRaced < 0 || r.wins < 0 || r.wins > r.timesRaced || r.bestRaceTime < 0f || r.bestLapTime < 0f) return false;
+            d.masterVolume = Mathf.Clamp01(d.masterVolume);
+            return true;
+        }
+    }
+}
+
+// ===================== SecureInt.cs =====================
+namespace Racing.Save
+{
+    /// <summary>
+    /// In-memory value stored XOR-masked with a rotating key plus a redundant shadow copy.
+    /// Defeats simple memory scanners (Cheat Engine "exact value" searches) and detects edits.
+    /// </summary>
+    public struct SecureInt
+    {
+        int masked, shadow, key;
+        bool init;
+        public static event Action TamperDetected;
+
+        public int Value
+        {
+            get
+            {
+                if (!init) return 0;
+                int a = masked ^ key;
+                int b = ~shadow ^ (key * 31 + 7);
+                if (a != b) { TamperDetected?.Invoke(); return Math.Min(a, b); }  // on mismatch take the lower (less beneficial) value
+                return a;
+            }
+            set
+            {
+                key = UnityEngine.Random.Range(int.MinValue, int.MaxValue);   // re-key on every write
+                masked = value ^ key;
+                shadow = ~(value ^ (key * 31 + 7));
+                init = true;
+            }
+        }
+
+        public static implicit operator int(SecureInt s) => s.Value;
+    }
+}
+
+// ===================== AndroidProtection.cs =====================
+namespace Racing.Security
+{
+    /// <summary>
+    /// - Blocks screenshots / screen recording / recent-apps thumbnails on Android (FLAG_SECURE),
+    ///   so players cannot capture or export images of the game.
+    /// - Confirms the game makes no network use (no INTERNET permission is declared; see README).
+    /// Add this component once, on a DontDestroyOnLoad object in the first scene.
+    /// </summary>
+    public class AndroidProtection : MonoBehaviour
+    {
+        void Awake()
+        {
+            DontDestroyOnLoad(gameObject);
+            Application.targetFrameRate = 60;
+            Screen.sleepTimeout = SleepTimeout.NeverSleep;
+#if UNITY_ANDROID && !UNITY_EDITOR
+            ApplySecureFlag();
+#endif
+        }
+
+#if UNITY_ANDROID && !UNITY_EDITOR
+        void OnApplicationFocus(bool focus) { if (focus) ApplySecureFlag(); }
+
+        static void ApplySecureFlag()
+        {
+            try
+            {
+                using (var unityPlayer = new AndroidJavaClass("com.unity3d.player.UnityPlayer"))
+                using (var activity = unityPlayer.GetStatic<AndroidJavaObject>("currentActivity"))
+                {
+                    activity.Call("runOnUiThread", new AndroidJavaRunnable(() =>
+                    {
+                        using (var window = activity.Call<AndroidJavaObject>("getWindow"))
+                        {
+                            const int FLAG_SECURE = 0x00002000;
+                            window.Call("addFlags", FLAG_SECURE);
+                        }
+                    }));
+                }
+            }
+            catch (System.Exception e) { Debug.LogWarning("FLAG_SECURE failed: " + e.Message); }
+        }
+#endif
+    }
+}
+
+// ===================== Track.cs =====================
+namespace Racing.Tracks
+{
+    /// <summary>Spline-based closed circuit generated from a seed: centreline, width, checkpoints, curvature.</summary>
+    public class Track
+    {
+        public Vector3[] center;       // sampled centreline (closed loop)
+        public Vector3[] forward;
+        public float[] curvature;      // 1/radius at each sample
+        public float width = 14f;
+        public float sampleSpacing;
+        public int checkpointStride = 8;   // a checkpoint every N samples
+        public int CheckpointCount => center.Length / checkpointStride;
+        public GameObject root;
+
+        public static Track Generate(int seed)
+        {
+            var rnd = new System.Random(seed);
+            const int controlCount = 11;
+            float baseR = 190f;
+            var ctrl = new Vector3[controlCount];
+            for (int i = 0; i < controlCount; i++)
+            {
+                float a = i * Mathf.PI * 2f / controlCount;
+                float r = baseR * (1f + ((float)rnd.NextDouble() - 0.5f) * 0.55f);
+                ctrl[i] = new Vector3(Mathf.Cos(a) * r * 1.35f, 0f, Mathf.Sin(a) * r);
+            }
+
+            var pts = new List<Vector3>();
+            const int perSeg = 24;
+            for (int i = 0; i < controlCount; i++)
+            {
+                Vector3 p0 = ctrl[(i - 1 + controlCount) % controlCount], p1 = ctrl[i],
+                        p2 = ctrl[(i + 1) % controlCount], p3 = ctrl[(i + 2) % controlCount];
+                for (int s = 0; s < perSeg; s++) pts.Add(CatmullRom(p0, p1, p2, p3, s / (float)perSeg));
+            }
+
+            // Resample at even spacing so the AI/progress maths is uniform.
+            var t = new Track();
+            float total = 0f;
+            for (int i = 0; i < pts.Count; i++) total += Vector3.Distance(pts[i], pts[(i + 1) % pts.Count]);
+            int n = Mathf.Max(64, Mathf.RoundToInt(total / 6f) / 8 * 8);   // multiple of checkpointStride
+            t.sampleSpacing = total / n;
+            t.center = new Vector3[n];
+            float acc = 0f, step = total / n; int seg = 0; float segLen = Vector3.Distance(pts[0], pts[1]);
+            for (int i = 0; i < n; i++)
+            {
+                float target = i * step;
+                while (acc + segLen < target && seg < pts.Count - 1) { acc += segLen; seg++; segLen = Vector3.Distance(pts[seg], pts[(seg + 1) % pts.Count]); }
+                float f = segLen > 0f ? (target - acc) / segLen : 0f;
+                t.center[i] = Vector3.Lerp(pts[seg], pts[(seg + 1) % pts.Count], f);
+            }
+
+            t.forward = new Vector3[n]; t.curvature = new float[n];
+            for (int i = 0; i < n; i++) t.forward[i] = (t.center[(i + 1) % n] - t.center[i]).normalized;
+            for (int i = 0; i < n; i++)
+            {
+                float ang = Vector3.Angle(t.forward[i], t.forward[(i + 1) % n]) * Mathf.Deg2Rad;
+                t.curvature[i] = ang / Mathf.Max(t.sampleSpacing, 0.1f);
+            }
+            // Light smoothing so curvature does not flicker.
+            var sm = new float[n];
+            for (int i = 0; i < n; i++) { float s = 0; for (int k = -2; k <= 2; k++) s += t.curvature[(i + k + n) % n]; sm[i] = s / 5f; }
+            t.curvature = sm;
+            return t;
+        }
+
+        static Vector3 CatmullRom(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, float t)
+        {
+            float t2 = t * t, t3 = t2 * t;
+            return 0.5f * ((2f * p1) + (-p0 + p2) * t + (2f * p0 - 5f * p1 + 4f * p2 - p3) * t2 + (-p0 + 3f * p1 - 3f * p2 + p3) * t3);
+        }
+
+        public int Wrap(int i) { int n = center.Length; return ((i % n) + n) % n; }
+        public Vector3 Right(int i) => Vector3.Cross(Vector3.up, forward[Wrap(i)]).normalized;
+
+        public int NearestSample(Vector3 pos, int hint, int window = 40)
+        {
+            int best = hint; float bd = float.MaxValue;
+            for (int k = -window; k <= window; k++)
+            {
+                int i = Wrap(hint + k);
+                float d = (center[i] - pos).sqrMagnitude;
+                if (d < bd) { bd = d; best = i; }
+            }
+            return best;
+        }
+
+        public Vector3 CheckpointPos(int cp) => center[(cp * checkpointStride) % center.Length];
+
+        // -------- scene geometry -------------------------------------------------------------
+        public void Build(Transform parent)
+        {
+            root = new GameObject("Track"); root.transform.SetParent(parent, false);
+            BuildGround();
+            BuildRoad();
+            BuildWalls();
+        }
+
+        void BuildGround()
+        {
+            var g = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            g.name = "Grass"; g.transform.SetParent(root.transform, false);
+            g.transform.position = new Vector3(0f, -0.5f, 0f);
+            g.transform.localScale = new Vector3(1800f, 1f, 1500f);
+            g.GetComponent<Renderer>().material = Mat(new Color(0.22f, 0.45f, 0.2f));
+            var tag = g.AddComponent<SurfaceTag>(); tag.surface = "grass"; tag.grip = 0.55f;
+        }
+
+        void BuildRoad()
+        {
+            int n = center.Length;
+            var verts = new Vector3[n * 2]; var uv = new Vector2[n * 2]; var tris = new int[n * 6];
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 r = Right(i) * width * 0.5f;
+                verts[i * 2] = center[i] - r + Vector3.up * 0.03f;
+                verts[i * 2 + 1] = center[i] + r + Vector3.up * 0.03f;
+                uv[i * 2] = new Vector2(0, i * 0.2f); uv[i * 2 + 1] = new Vector2(1, i * 0.2f);
+                int a = i * 2, b = i * 2 + 1, c = ((i + 1) % n) * 2, d = ((i + 1) % n) * 2 + 1;
+                tris[i * 6] = a; tris[i * 6 + 1] = c; tris[i * 6 + 2] = b;
+                tris[i * 6 + 3] = b; tris[i * 6 + 4] = c; tris[i * 6 + 5] = d;
+            }
+            var go = MeshObject("Road", verts, uv, tris, Mat(new Color(0.18f, 0.18f, 0.2f)));
+            var tag = go.AddComponent<SurfaceTag>(); tag.surface = "asphalt"; tag.grip = 1f;
+            go.AddComponent<MeshCollider>();
+        }
+
+        void BuildWalls()
+        {
+            BuildWallSide(-1f); BuildWallSide(1f);
+        }
+
+        void BuildWallSide(float side)
+        {
+            int n = center.Length; float h = 1.0f;
+            var verts = new Vector3[n * 2]; var uv = new Vector2[n * 2]; var tris = new int[n * 12];
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 p = center[i] + Right(i) * side * (width * 0.5f + 2.5f);
+                verts[i * 2] = p; verts[i * 2 + 1] = p + Vector3.up * h;
+                uv[i * 2] = new Vector2(i * 0.2f, 0); uv[i * 2 + 1] = new Vector2(i * 0.2f, 1);
+                int a = i * 2, b = i * 2 + 1, c = ((i + 1) % n) * 2, d = ((i + 1) % n) * 2 + 1;
+                // double-sided so both faces collide
+                tris[i * 12] = a; tris[i * 12 + 1] = b; tris[i * 12 + 2] = c;
+                tris[i * 12 + 3] = b; tris[i * 12 + 4] = d; tris[i * 12 + 5] = c;
+                tris[i * 12 + 6] = a; tris[i * 12 + 7] = c; tris[i * 12 + 8] = b;
+                tris[i * 12 + 9] = b; tris[i * 12 + 10] = c; tris[i * 12 + 11] = d;
+            }
+            var go = MeshObject("Wall", verts, uv, tris, Mat(new Color(0.8f, 0.8f, 0.82f)));
+            go.AddComponent<MeshCollider>();
+        }
+
+        GameObject MeshObject(string name, Vector3[] v, Vector2[] uv, int[] t, Material m)
+        {
+            var go = new GameObject(name); go.transform.SetParent(root.transform, false);
+            var mesh = new Mesh { name = name, indexFormat = UnityEngine.Rendering.IndexFormat.UInt32 };
+            mesh.vertices = v; mesh.uv = uv; mesh.triangles = t; mesh.RecalculateNormals(); mesh.RecalculateBounds();
+            go.AddComponent<MeshFilter>().sharedMesh = mesh;
+            go.AddComponent<MeshRenderer>().sharedMaterial = m;
+            return go;
+        }
+
+        public static Material Mat(Color c)
+        {
+            var sh = Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard") ?? Shader.Find("Sprites/Default");
+            var m = new Material(sh); m.color = c;
+            if (m.HasProperty("_BaseColor")) m.SetColor("_BaseColor", c);
+            return m;
+        }
+
+        /// <summary>Grid slot behind the start line: two columns, 8 m between rows.</summary>
+        public void GridSlot(int index, out Vector3 pos, out Quaternion rot)
+        {
+            int row = index / 2, col = index % 2;
+            int sample = Wrap(-(3 + row * 2 + 2));            // ~6 m per sample spacing: rows 12 m apart
+            Vector3 side = Right(sample) * (col == 0 ? -2.6f : 2.6f);
+            pos = center[sample] + side + Vector3.up * 0.9f;
+            rot = Quaternion.LookRotation(forward[sample], Vector3.up);
+        }
+    }
+}
+
+// ===================== GameFlow.cs =====================
+namespace Racing.UI
+{
+    /// <summary>
+    /// Minimal IMGUI front-end (menu, starter pick, garage, race select, HUD, results) so the game is playable
+    /// end to end. Replace with uGUI / UI Toolkit for production; all logic lives in EconomyManager / RaceManager.
+    /// </summary>
+    public class GameFlow : MonoBehaviour
+    {
+        enum Screen_ { Starter, Menu, Garage, Races, Settings, Racing, Results }
+        Screen_ screen;
+        RaceManager rm;
+        string toast;
+        float toastUntil;
+        Vector2 scroll;
+        GUIStyle label, button, big;
+
+        void Start()
+        {
+            Time.fixedDeltaTime = 1f / 120f;
+            Time.maximumDeltaTime = 0.1f;
+            SaveSystem.Load();
+            rm = gameObject.AddComponent<RaceManager>();
+            if (SaveSystem.LoadMessage != null) Toast(SaveSystem.LoadMessage, 6f);
+            screen = EconomyManager.HasChosenStarter ? Screen_.Menu : Screen_.Starter;
+            if (Camera.main == null) { var c = new GameObject("Main Camera", typeof(Camera), typeof(AudioListener)); c.tag = "MainCamera"; c.transform.position = new Vector3(0, 8, -12); c.transform.LookAt(Vector3.zero); }
+        }
+
+        void OnApplicationPause(bool paused) { if (paused) SaveSystem.Save(); }
+        void OnApplicationQuit() { SaveSystem.Save(); }
+
+        void Toast(string m, float t = 3f) { toast = m; toastUntil = Time.unscaledTime + t; }
+
+        void Styles()
+        {
+            int fs = Mathf.Max(16, UnityEngine.Screen.height / 28);
+            if (label == null || label.fontSize != fs)
+            {
+                label = new GUIStyle(GUI.skin.label) { fontSize = fs, richText = true };
+                button = new GUIStyle(GUI.skin.button) { fontSize = fs, richText = true };
+                big = new GUIStyle(GUI.skin.label) { fontSize = fs * 2, fontStyle = FontStyle.Bold, alignment = TextAnchor.UpperCenter };
+            }
+        }
+
+        void OnGUI()
+        {
+            Styles();
+            float W = UnityEngine.Screen.width, H = UnityEngine.Screen.height, rowH = label.fontSize * 2.2f;
+
+            if (Time.unscaledTime < toastUntil)
+                GUI.Box(new Rect(W * 0.1f, H - rowH * 1.4f, W * 0.8f, rowH), toast);
+
+            switch (screen)
+            {
+                case Screen_.Starter: StarterScreen(W, H, rowH); break;
+                case Screen_.Menu: MenuScreen(W, H, rowH); break;
+                case Screen_.Garage: GarageScreen(W, H, rowH); break;
+                case Screen_.Races: RaceSelect(W, H, rowH); break;
+                case Screen_.Settings: SettingsScreen(W, H, rowH); break;
+                case Screen_.Racing: Hud(W, H, rowH); break;
+                case Screen_.Results: Results(W, H, rowH); break;
+            }
+        }
+
+        void Header(float W, string title, string sub = null)
+        {
+            GUI.Label(new Rect(0, 8, W, label.fontSize * 3), title, big);
+            GUI.Label(new Rect(20, label.fontSize * 3.2f, W - 40, label.fontSize * 2), sub ?? $"Balance: <b>${EconomyManager.Balance:N0}</b>", label);
+        }
+
+        // ------------------------------------------------------------------ starter pick
+        void StarterScreen(float W, float H, float rowH)
+        {
+            Header(W, "Choose your first car", "Pick one Starter car for free. Everything else is earned by racing.");
+            float y = rowH * 3.2f;
+            foreach (var c in GameDataLoader.Cars.cars.Where(c => c.tier == Tier.Starter))
+            {
+                if (GUI.Button(new Rect(W * 0.1f, y, W * 0.8f, rowH * 1.4f), $"{c.displayName}  ({c.drive}, {c.massKg:0} kg)", button))
+                {
+                    EconomyManager.ChooseFreeStarter(c.id); screen = Screen_.Menu;
+                }
+                y += rowH * 1.6f;
+            }
+        }
+
+        // ------------------------------------------------------------------ main menu
+        void MenuScreen(float W, float H, float rowH)
+        {
+            Header(W, "Offline Racing");
+            float y = rowH * 3.4f; float w = W * 0.6f, x = (W - w) / 2f;
+            if (GUI.Button(new Rect(x, y, w, rowH * 1.3f), "Race", button)) screen = Screen_.Races; y += rowH * 1.5f;
+            if (GUI.Button(new Rect(x, y, w, rowH * 1.3f), "Garage / Showroom", button)) screen = Screen_.Garage; y += rowH * 1.5f;
+            if (GUI.Button(new Rect(x, y, w, rowH * 1.3f), "Settings", button)) screen = Screen_.Settings; y += rowH * 1.5f;
+            var p = EconomyManager.ProgressToNextCar(out var next);
+            if (next != null)
+            {
+                GUI.Label(new Rect(x, y, w, rowH), $"Next car: {next.displayName} (${next.priceUsd:N0})", label);
+                GUI.Box(new Rect(x, y + rowH, w, rowH * 0.5f), "");
+                GUI.Box(new Rect(x, y + rowH, w * p, rowH * 0.5f), "");
+            }
+        }
+
+        // ------------------------------------------------------------------ garage
+        void GarageScreen(float W, float H, float rowH)
+        {
+            Header(W, "Garage");
+            float top = rowH * 3.2f;
+            scroll = GUI.BeginScrollView(new Rect(10, top, W - 20, H - top - rowH * 1.6f), scroll, new Rect(0, 0, W - 60, GameDataLoader.Cars.cars.Length * rowH * 2.6f));
+            float y = 0;
+            foreach (var c in GameDataLoader.Cars.cars)
+            {
+                bool owned = EconomyManager.IsUnlocked(c.id);
+                bool selected = SaveSystem.Data.selectedCar == c.id;
+                string req;
+                bool ok = EconomyManager.MeetsRequirements(c, out req);
+                string status = owned ? (selected ? "<b>SELECTED</b>" : "Owned")
+                    : !ok ? $"<color=#ff8080>Locked: {req}</color>" : $"${c.priceUsd:N0}";
+                GUI.Label(new Rect(0, y, W * 0.6f, rowH * 2f), $"<b>{c.displayName}</b>  [{c.tier}] {c.drive}\n{status}", label);
+                string action = owned ? (selected ? "" : "Select") : (c.tier == Tier.Starter && !EconomyManager.HasChosenStarter ? "Pick" : "Buy");
+                if (action != "" && GUI.Button(new Rect(W * 0.62f, y + 4, W * 0.28f, rowH * 1.5f), action, button))
+                {
+                    if (owned) EconomyManager.SelectCar(c.id);
+                    else if (EconomyManager.TryPurchase(c.id, out string why)) Toast($"Unlocked {c.displayName}!");
+                    else Toast(why);
+                }
+                y += rowH * 2.6f;
+            }
+            GUI.EndScrollView();
+            if (GUI.Button(new Rect(20, H - rowH * 1.5f, W * 0.3f, rowH * 1.3f), "Back", button)) screen = Screen_.Menu;
+        }
+
+        // ------------------------------------------------------------------ race select
+        void RaceSelect(float W, float H, float rowH)
+        {
+            Header(W, "Race Calendar");
+            var races = GameDataLoader.Economy.races;
+            float top = rowH * 3.2f;
+            scroll = GUI.BeginScrollView(new Rect(10, top, W - 20, H - top - rowH * 1.6f), scroll, new Rect(0, 0, W - 60, races.Length * rowH * 2.1f));
+            float y = 0;
+            foreach (var r in races)
+            {
+                var rec = SaveSystem.Data.Record(r.id);
+                GUI.Label(new Rect(0, y, W * 0.65f, rowH * 2f), $"<b>{r.displayName}</b>  {r.laps} laps\nPrize ${r.basePrizeUsd:N0}  |  Wins {rec.wins}  Best {FormatTime(rec.bestRaceTime)}", label);
+                if (GUI.Button(new Rect(W * 0.68f, y + 4, W * 0.22f, rowH * 1.5f), "Start", button)) BeginRace(r);
+                y += rowH * 2.1f;
+            }
+            GUI.EndScrollView();
+            if (GUI.Button(new Rect(20, H - rowH * 1.5f, W * 0.3f, rowH * 1.3f), "Back", button)) screen = Screen_.Menu;
+        }
+
+        void BeginRace(RaceDef r)
+        {
+            var car = GameDataLoader.FindCar(SaveSystem.Data.selectedCar);
+            if (car == null) { Toast("Select a car in the garage first"); return; }
+            rm.StartRace(r, car);
+            screen = Screen_.Racing;
+        }
+
+        // ------------------------------------------------------------------ settings
+        void SettingsScreen(float W, float H, float rowH)
+        {
+            Header(W, "Settings", "");
+            var d = SaveSystem.Data; float y = rowH * 3f; float x = W * 0.15f, w = W * 0.7f;
+            d.tractionControl = GUI.Toggle(new Rect(x, y, w, rowH), d.tractionControl, " Traction control", label); y += rowH * 1.2f;
+            d.abs = GUI.Toggle(new Rect(x, y, w, rowH), d.abs, " ABS", label); y += rowH * 1.2f;
+            d.automatic = GUI.Toggle(new Rect(x, y, w, rowH), d.automatic, " Automatic gearbox", label); y += rowH * 1.2f;
+            string[] names = { "Easy (x0.8 prizes)", "Normal", "Hard (x1.4 prizes)" };
+            GUI.Label(new Rect(x, y, w, rowH), "Difficulty: " + names[d.difficulty], label); y += rowH;
+            d.difficulty = Mathf.RoundToInt(GUI.HorizontalSlider(new Rect(x, y + 8, w, rowH), d.difficulty, 0, 2)); y += rowH * 1.4f;
+            GUI.Label(new Rect(x, y, w, rowH), "Volume", label); y += rowH;
+            d.masterVolume = GUI.HorizontalSlider(new Rect(x, y + 8, w, rowH), d.masterVolume, 0f, 1f); AudioListener.volume = d.masterVolume;
+            if (GUI.Button(new Rect(20, H - rowH * 1.5f, W * 0.3f, rowH * 1.3f), "Back", button)) { SaveSystem.Save(); screen = Screen_.Menu; }
+        }
+
+        // ------------------------------------------------------------------ HUD
+        void Hud(float W, float H, float rowH)
+        {
+            var p = rm.Player; if (p == null) return;
+            var car = p.car;
+            GUI.Label(new Rect(20, 10, W * 0.5f, rowH * 4),
+                $"<b>{car.SpeedKmh:0}</b> km/h\nGear {(car.engine.Gear < 0 ? "R" : car.engine.Gear.ToString())}   {car.engine.Rpm:0} rpm\n{(car.engine.Automatic ? "AUTO" : "MANUAL")}", label);
+            GUI.Label(new Rect(W - W * 0.4f, 10, W * 0.38f, rowH * 4),
+                $"Pos <b>{p.place}/{rm.Racers.Count}</b>\nLap {Mathf.Clamp(p.lap, 1, rm.Def.laps)}/{rm.Def.laps}\n{FormatTime(Mathf.Max(0, rm.RaceTime - p.lapStartTime))}", label);
+
+            if (rm.State == RaceState.Countdown)
+                GUI.Label(new Rect(0, H * 0.3f, W, H * 0.3f), Mathf.CeilToInt(rm.CountdownLeft - 0.5f) > 0 ? Mathf.CeilToInt(rm.CountdownLeft - 0.5f).ToString() : "GO!", big);
+
+            if (GUI.Button(new Rect(W - W * 0.2f, H - rowH * 1.4f, W * 0.18f, rowH * 1.2f), "Reset", button)) rm.RespawnPlayer();
+            if (rm.State == RaceState.Finished) screen = Screen_.Results;
+        }
+
+        // ------------------------------------------------------------------ results
+        void Results(float W, float H, float rowH)
+        {
+            var p = rm.LastPayout;
+            Header(W, $"Finished {Ordinal(rm.PlayerPlace)}", $"Time {FormatTime(rm.Player.finishTime)}   Best lap {FormatTime(rm.Player.bestLap)}");
+            float y = rowH * 3.4f, x = W * 0.2f, w = W * 0.6f;
+            void Row(string a, int v) { if (v != 0) { GUI.Label(new Rect(x, y, w * 0.65f, rowH), a, label); GUI.Label(new Rect(x + w * 0.65f, y, w * 0.35f, rowH), $"+${v:N0}", label); y += rowH; } }
+            Row($"Placement (x{p.difficultyMult:0.0} diff, x{p.repeatMult:0.00} repeat)", p.placement);
+            Row("Fastest lap", p.fastestLap); Row("Clean race", p.clean); Row($"Overtakes ({rm.Player.overtakes})", p.overtakes);
+            Row("First win on this track", p.firstWin); Row("Cup completed!", p.cupBonus);
+            GUI.Label(new Rect(x, y + 8, w, rowH * 1.2f), $"<b>Total +${p.total:N0}</b>   Balance ${EconomyManager.Balance:N0}", label);
+            if (GUI.Button(new Rect(W * 0.2f, H - rowH * 1.6f, W * 0.28f, rowH * 1.3f), "Menu", button)) { rm.Cleanup(); screen = Screen_.Menu; }
+            if (GUI.Button(new Rect(W * 0.52f, H - rowH * 1.6f, W * 0.28f, rowH * 1.3f), "Races", button)) { rm.Cleanup(); screen = Screen_.Races; }
+        }
+
+        static string Ordinal(int n) => n + (n == 1 ? "st" : n == 2 ? "nd" : n == 3 ? "rd" : "th");
+        static string FormatTime(float t) { if (t <= 0f) return "--:--.--"; int m = (int)(t / 60); return $"{m}:{t - m * 60:00.00}"; }
+    }
+}
+
+// ===================== BuildConfig.cs =====================
+#if UNITY_EDITOR
+namespace Racing.EditorTools
+{
+    /// <summary>Menu: Racing > Apply Android Release Settings. Sets min spec (Android 8 / API 26), IL2CPP, ARM64, no internet.</summary>
+    public static class BuildConfig
+    {
+        [MenuItem("Racing/Apply Android Release Settings")]
+        public static void Apply()
+        {
+            PlayerSettings.SetScriptingBackend(BuildTargetGroup.Android, ScriptingImplementation.IL2CPP);
+            PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64 | AndroidArchitecture.ARMv7;
+            PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel26;   // Android 8.0
+            PlayerSettings.Android.forceInternetPermission = false;
+            PlayerSettings.Android.forceSDCardPermission = false;
+            PlayerSettings.SetManagedStrippingLevel(BuildTargetGroup.Android, ManagedStrippingLevel.High);
+            PlayerSettings.stripEngineCode = true;
+            PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, new[] { UnityEngine.Rendering.GraphicsDeviceType.OpenGLES3, UnityEngine.Rendering.GraphicsDeviceType.Vulkan });
+            PlayerSettings.defaultInterfaceOrientation = UIOrientation.LandscapeLeft;
+            PlayerSettings.Android.useCustomKeystore = true;   // set your own keystore in Player Settings > Publishing Settings
+            EditorUserBuildSettings.androidBuildSubtarget = MobileTextureSubtarget.ASTC;
+            EditorUserBuildSettings.buildAppBundle = true;
+            EditorUserBuildSettings.development = false;
+            QualitySettings.SetQualityLevel(1);
+            Debug.Log("Android release settings applied. Set the keystore, then File > Build Settings.");
+        }
+    }
+}
+#endif
+
+// ===================== Embedded data (was Resources/*.json) =====================
+namespace Racing.Data
+{
+    public static class EmbeddedData
+    {
+        public const string CarsJson = @"{
+  ""cars"": [
+    {
+      ""id"": ""lumiere_petit_rs"", ""displayName"": ""Lumiere Petit RS"", ""tier"": 0, ""priceUsd"": 32000, ""unlockWins"": 0, ""unlockCups"": 0,
+      ""drive"": 0, ""diff"": 1, ""frontTorqueSplit"": 0.4,
+      ""massKg"": 1280, ""wheelbase"": 2.58, ""trackWidth"": 1.52, ""comHeight"": 0.52, ""comForwardBias"": 0.58,
+      ""torqueRpm"": [1000, 2000, 3000, 4000, 5000, 6000, 6800],
+      ""torqueNm"":  [170, 290, 370, 400, 390, 350, 300],
+      ""idleRpm"": 900, ""redlineRpm"": 6800, ""engineBrakeNm"": 40,
+      ""gearRatios"": [3.62, 2.19, 1.52, 1.14, 0.91, 0.76], ""reverseRatio"": 3.4, ""finalDrive"": 4.1,
+      ""drivetrainEfficiency"": 0.88, ""shiftTime"": 0.18,
+      ""wheelRadius"": 0.32, ""springRate"": 52000, ""damperBump"": 4200, ""damperRebound"": 5200, ""suspensionTravel"": 0.22, ""antiRoll"": 9000,
+      ""tireMu"": 1.15, ""tireB"": 11, ""tireC"": 1.6, ""tireE"": 0.1, ""frontGripScale"": 0.97, ""rearGripScale"": 1.0,
+      ""brakeTorque"": 2500, ""brakeBiasFront"": 0.62,
+      ""cd"": 0.33, ""cl"": 0.05, ""frontalArea"": 2.1,
+      ""maxSteerDeg"": 32, ""steerSpeedFalloff"": 28
+    },
+    {
+      ""id"": ""bavaro_kompakt_240"", ""displayName"": ""Bavaro Kompakt 240"", ""tier"": 0, ""priceUsd"": 42000, ""unlockWins"": 0, ""unlockCups"": 0,
+      ""drive"": 1, ""diff"": 1, ""frontTorqueSplit"": 0.4,
+      ""massKg"": 1500, ""wheelbase"": 2.69, ""trackWidth"": 1.55, ""comHeight"": 0.50, ""comForwardBias"": 0.50,
+      ""torqueRpm"": [1000, 2000, 3000, 4000, 5000, 6000, 7000],
+      ""torqueNm"":  [250, 440, 500, 500, 480, 430, 360],
+      ""idleRpm"": 850, ""redlineRpm"": 7000, ""engineBrakeNm"": 50,
+      ""gearRatios"": [4.11, 2.32, 1.54, 1.18, 1.0, 0.85], ""reverseRatio"": 3.9, ""finalDrive"": 3.46,
+      ""drivetrainEfficiency"": 0.89, ""shiftTime"": 0.16,
+      ""wheelRadius"": 0.33, ""springRate"": 56000, ""damperBump"": 4500, ""damperRebound"": 5600, ""suspensionTravel"": 0.22, ""antiRoll"": 9500,
+      ""tireMu"": 1.2, ""tireB"": 11, ""tireC"": 1.6, ""tireE"": 0.1, ""frontGripScale"": 1.0, ""rearGripScale"": 0.98,
+      ""brakeTorque"": 2900, ""brakeBiasFront"": 0.62,
+      ""cd"": 0.31, ""cl"": 0.06, ""frontalArea"": 2.15,
+      ""maxSteerDeg"": 33, ""steerSpeedFalloff"": 28
+    },
+    {
+      ""id"": ""sternau_a_performance"", ""displayName"": ""Sternau A-Performance"", ""tier"": 0, ""priceUsd"": 55000, ""unlockWins"": 0, ""unlockCups"": 0,
+      ""drive"": 2, ""diff"": 1, ""frontTorqueSplit"": 0.35,
+      ""massKg"": 1650, ""wheelbase"": 2.73, ""trackWidth"": 1.58, ""comHeight"": 0.52, ""comForwardBias"": 0.55,
+      ""torqueRpm"": [1000, 2000, 3000, 4000, 5000, 6000, 6800],
+      ""torqueNm"":  [200, 420, 480, 500, 490, 450, 380],
+      ""idleRpm"": 850, ""redlineRpm"": 6800, ""engineBrakeNm"": 45,
+      ""gearRatios"": [3.9, 2.4, 1.6, 1.2, 0.95, 0.8, 0.67], ""reverseRatio"": 3.6, ""finalDrive"": 4.05,
+      ""drivetrainEfficiency"": 0.86, ""shiftTime"": 0.12,
+      ""wheelRadius"": 0.33, ""springRate"": 58000, ""damperBump"": 4700, ""damperRebound"": 5900, ""suspensionTravel"": 0.22, ""antiRoll"": 10000,
+      ""tireMu"": 1.2, ""tireB"": 11, ""tireC"": 1.6, ""tireE"": 0.1, ""frontGripScale"": 1.0, ""rearGripScale"": 1.0,
+      ""brakeTorque"": 3100, ""brakeBiasFront"": 0.64,
+      ""cd"": 0.30, ""cl"": 0.07, ""frontalArea"": 2.2,
+      ""maxSteerDeg"": 32, ""steerSpeedFalloff"": 30
+    },
+    {
+      ""id"": ""bavaro_coupe_m"", ""displayName"": ""Bavaro Coupe M-Sport"", ""tier"": 1, ""priceUsd"": 82000, ""unlockWins"": 8, ""unlockCups"": 0,
+      ""drive"": 1, ""diff"": 1, ""frontTorqueSplit"": 0.4,
+      ""massKg"": 1650, ""wheelbase"": 2.86, ""trackWidth"": 1.62, ""comHeight"": 0.50, ""comForwardBias"": 0.49,
+      ""torqueRpm"": [1000, 2000, 3000, 4000, 5000, 6000, 7000, 7500],
+      ""torqueNm"":  [300, 520, 650, 700, 690, 650, 580, 500],
+      ""idleRpm"": 850, ""redlineRpm"": 7400, ""engineBrakeNm"": 55,
+      ""gearRatios"": [4.11, 2.32, 1.54, 1.18, 1.0, 0.85], ""reverseRatio"": 3.9, ""finalDrive"": 3.15,
+      ""drivetrainEfficiency"": 0.9, ""shiftTime"": 0.12,
+      ""wheelRadius"": 0.34, ""springRate"": 62000, ""damperBump"": 5000, ""damperRebound"": 6300, ""suspensionTravel"": 0.2, ""antiRoll"": 11000,
+      ""tireMu"": 1.25, ""tireB"": 11, ""tireC"": 1.6, ""tireE"": 0.1, ""frontGripScale"": 1.0, ""rearGripScale"": 0.97,
+      ""brakeTorque"": 3300, ""brakeBiasFront"": 0.62,
+      ""cd"": 0.32, ""cl"": 0.08, ""frontalArea"": 2.2,
+      ""maxSteerDeg"": 31, ""steerSpeedFalloff"": 30
+    },
+    {
+      ""id"": ""sternau_v8_torque"", ""displayName"": ""Sternau V8 Torque"", ""tier"": 1, ""priceUsd"": 88000, ""unlockWins"": 10, ""unlockCups"": 0,
+      ""drive"": 1, ""diff"": 1, ""frontTorqueSplit"": 0.4,
+      ""massKg"": 1850, ""wheelbase"": 2.84, ""trackWidth"": 1.6, ""comHeight"": 0.52, ""comForwardBias"": 0.54,
+      ""torqueRpm"": [1000, 2000, 3000, 4000, 5000, 6000, 6800],
+      ""torqueNm"":  [400, 650, 720, 740, 720, 650, 560],
+      ""idleRpm"": 750, ""redlineRpm"": 6800, ""engineBrakeNm"": 60,
+      ""gearRatios"": [4.38, 2.86, 1.92, 1.37, 1.0, 0.82, 0.73], ""reverseRatio"": 3.4, ""finalDrive"": 2.82,
+      ""drivetrainEfficiency"": 0.88, ""shiftTime"": 0.14,
+      ""wheelRadius"": 0.34, ""springRate"": 66000, ""damperBump"": 5400, ""damperRebound"": 6800, ""suspensionTravel"": 0.2, ""antiRoll"": 11500,
+      ""tireMu"": 1.2, ""tireB"": 11, ""tireC"": 1.6, ""tireE"": 0.1, ""frontGripScale"": 1.0, ""rearGripScale"": 0.95,
+      ""brakeTorque"": 3600, ""brakeBiasFront"": 0.64,
+      ""cd"": 0.33, ""cl"": 0.06, ""frontalArea"": 2.3,
+      ""maxSteerDeg"": 30, ""steerSpeedFalloff"": 30
+    },
+    {
+      ""id"": ""bavaro_sprint_gt"", ""displayName"": ""Bavaro Sprint GT"", ""tier"": 2, ""priceUsd"": 145000, ""unlockWins"": 18, ""unlockCups"": 1,
+      ""drive"": 2, ""diff"": 1, ""frontTorqueSplit"": 0.3,
+      ""massKg"": 1850, ""wheelbase"": 2.98, ""trackWidth"": 1.65, ""comHeight"": 0.50, ""comForwardBias"": 0.5,
+      ""torqueRpm"": [1000, 2000, 3000, 4000, 5000, 6000, 7000, 7200],
+      ""torqueNm"":  [450, 700, 780, 800, 800, 780, 720, 640],
+      ""idleRpm"": 800, ""redlineRpm"": 7200, ""engineBrakeNm"": 60,
+      ""gearRatios"": [5.0, 3.2, 2.14, 1.72, 1.31, 1.0, 0.82, 0.64], ""reverseRatio"": 3.9, ""finalDrive"": 3.15,
+      ""drivetrainEfficiency"": 0.9, ""shiftTime"": 0.1,
+      ""wheelRadius"": 0.35, ""springRate"": 72000, ""damperBump"": 5800, ""damperRebound"": 7400, ""suspensionTravel"": 0.19, ""antiRoll"": 13000,
+      ""tireMu"": 1.35, ""tireB"": 11, ""tireC"": 1.62, ""tireE"": 0.1, ""frontGripScale"": 1.0, ""rearGripScale"": 1.0,
+      ""brakeTorque"": 4300, ""brakeBiasFront"": 0.62,
+      ""cd"": 0.31, ""cl"": 0.14, ""frontalArea"": 2.3,
+      ""maxSteerDeg"": 29, ""steerSpeedFalloff"": 26
+    },
+    {
+      ""id"": ""lumiere_apex_flagship"", ""displayName"": ""Lumiere Apex Flagship"", ""tier"": 2, ""priceUsd"": 250000, ""unlockWins"": 30, ""unlockCups"": 2,
+      ""drive"": 1, ""diff"": 1, ""frontTorqueSplit"": 0.4,
+      ""massKg"": 1480, ""wheelbase"": 2.70, ""trackWidth"": 1.65, ""comHeight"": 0.46, ""comForwardBias"": 0.42,
+      ""torqueRpm"": [1000, 2500, 4000, 5500, 7000, 8000, 8800],
+      ""torqueNm"":  [250, 450, 620, 700, 720, 680, 600],
+      ""idleRpm"": 1000, ""redlineRpm"": 8800, ""engineBrakeNm"": 55,
+      ""gearRatios"": [3.9, 2.5, 1.8, 1.4, 1.12, 0.92, 0.76], ""reverseRatio"": 3.5, ""finalDrive"": 4.1,
+      ""drivetrainEfficiency"": 0.92, ""shiftTime"": 0.08,
+      ""wheelRadius"": 0.34, ""springRate"": 78000, ""damperBump"": 6200, ""damperRebound"": 8000, ""suspensionTravel"": 0.18, ""antiRoll"": 14500,
+      ""tireMu"": 1.45, ""tireB"": 12, ""tireC"": 1.65, ""tireE"": 0.05, ""frontGripScale"": 1.0, ""rearGripScale"": 0.94,
+      ""brakeTorque"": 4000, ""brakeBiasFront"": 0.58,
+      ""cd"": 0.34, ""cl"": 0.2, ""frontalArea"": 2.0,
+      ""maxSteerDeg"": 27, ""steerSpeedFalloff"": 22
+    }
+  ]
+}
+";
+
+        public const string EconomyJson = @"{
+  ""startingBalanceUsd"": 0,
+  ""placementMultiplier"": [1.0, 0.6, 0.4, 0.2, 0.15, 0.1],
+  ""fastestLapBonusPct"": 0.1,
+  ""cleanRacePct"": 0.1,
+  ""overtakeBonusUsd"": 150,
+  ""difficultyMultiplier"": [0.8, 1.0, 1.4],
+  ""repeatDecay"": [1.0, 0.7, 0.5, 0.35, 0.25, 0.2],
+  ""cupWinBonusUsd"": 15000,
+  ""races"": [
+    { ""id"": ""rk1"", ""cupId"": ""rookie"", ""displayName"": ""Rookie: Harbour Loop"",   ""laps"": 3, ""basePrizeUsd"": 3000, ""aiCount"": 5, ""aiSkill"": 0.45, ""trackSeed"": 11 },
+    { ""id"": ""rk2"", ""cupId"": ""rookie"", ""displayName"": ""Rookie: Hill Sprint"",    ""laps"": 3, ""basePrizeUsd"": 3500, ""aiCount"": 5, ""aiSkill"": 0.50, ""trackSeed"": 12 },
+    { ""id"": ""rk3"", ""cupId"": ""rookie"", ""displayName"": ""Rookie: Dockside"",       ""laps"": 3, ""basePrizeUsd"": 4000, ""aiCount"": 5, ""aiSkill"": 0.55, ""trackSeed"": 13 },
+    { ""id"": ""cl1"", ""cupId"": ""club"",   ""displayName"": ""Club: Ridge Circuit"",    ""laps"": 3, ""basePrizeUsd"": 6000, ""aiCount"": 5, ""aiSkill"": 0.60, ""trackSeed"": 21 },
+    { ""id"": ""cl2"", ""cupId"": ""club"",   ""displayName"": ""Club: Salt Flats Ring"",  ""laps"": 4, ""basePrizeUsd"": 7000, ""aiCount"": 5, ""aiSkill"": 0.65, ""trackSeed"": 22 },
+    { ""id"": ""cl3"", ""cupId"": ""club"",   ""displayName"": ""Club: Old Town"",         ""laps"": 4, ""basePrizeUsd"": 8000, ""aiCount"": 5, ""aiSkill"": 0.68, ""trackSeed"": 23 },
+    { ""id"": ""pr1"", ""cupId"": ""pro"",    ""displayName"": ""Pro: Coastal GP"",        ""laps"": 4, ""basePrizeUsd"": 12000, ""aiCount"": 5, ""aiSkill"": 0.74, ""trackSeed"": 31 },
+    { ""id"": ""pr2"", ""cupId"": ""pro"",    ""displayName"": ""Pro: Mountain Pass"",     ""laps"": 4, ""basePrizeUsd"": 14000, ""aiCount"": 5, ""aiSkill"": 0.78, ""trackSeed"": 32 },
+    { ""id"": ""pr3"", ""cupId"": ""pro"",    ""displayName"": ""Pro: Night City"",        ""laps"": 5, ""basePrizeUsd"": 16000, ""aiCount"": 5, ""aiSkill"": 0.82, ""trackSeed"": 33 },
+    { ""id"": ""el1"", ""cupId"": ""elite"",  ""displayName"": ""Elite: Grand Prix"",      ""laps"": 5, ""basePrizeUsd"": 22000, ""aiCount"": 5, ""aiSkill"": 0.88, ""trackSeed"": 41 },
+    { ""id"": ""el2"", ""cupId"": ""elite"",  ""displayName"": ""Elite: Alpine Run"",      ""laps"": 5, ""basePrizeUsd"": 26000, ""aiCount"": 5, ""aiSkill"": 0.92, ""trackSeed"": 42 },
+    { ""id"": ""el3"", ""cupId"": ""elite"",  ""displayName"": ""Elite: World Final"",     ""laps"": 5, ""basePrizeUsd"": 32000, ""aiCount"": 5, ""aiSkill"": 0.96, ""trackSeed"": 43 }
+  ]
+}
+";
+    }
+}
+
